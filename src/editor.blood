@@ -1,0 +1,638 @@
+namespace blood_repl.editor
+
+pub const MAX_HISTORY: u64 = 1000u64
+
+pub enum ReadEvent {
+    Line { text: str },
+    Interrupted,
+    Eof,
+}
+
+pub struct History {
+    entries: Vec<str>,
+    file_path: Option<str>,
+}
+
+pub fn History.new(file_path: Option<str>) -> History {
+    History { entries: [], file_path: file_path.clone() }
+}
+
+pub fn default_history_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_REPL_HISTORY") is .Some(p) {
+        if !p.is_empty() { return .Some(p) }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() { return .Some("${home}/.blood_repl_history") }
+    }
+    .None
+}
+
+priv fn escape_history_line(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch == '\\' {
+            b.push_str("\\\\")
+        } else if ch == '\n' {
+            b.push_str("\\n")
+        } else if ch == '\r' {
+            // drop CR
+        } else {
+            b.push_byte(ch)
+        }
+        i += 1
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn unescape_history_line(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '\\' && i + 1 < n {
+            let nxt = s.byte(i + 1)
+            if nxt == 'n' {
+                b.push_byte('\n')
+                i += 2
+                continue
+            } else if nxt == '\\' {
+                b.push_byte('\\')
+                i += 2
+                continue
+            }
+        }
+        b.push_byte(ch)
+        i += 1
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn History.load(mut h: History) needs { std.sys.Fs } {
+    let path = match h.file_path {
+        .Some(p) => p.clone(),
+        .None => return,
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return
+        std.Malformed { .. } => return
+    }
+    let lines = raw.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let entry = unescape_history_line(lines[i])
+        if !entry.trim().is_empty() {
+            h.entries.push(entry.clone())
+        }
+        i += 1
+    }
+    if h.entries.len() > MAX_HISTORY {
+        let keep_from = h.entries.len() - MAX_HISTORY
+        let trimmed: Vec<str> = []
+        let j = keep_from
+        while j < h.entries.len() {
+            trimmed.push(h.entries[j].clone())
+            j += 1
+        }
+        h.entries = trimmed
+    }
+}
+
+pub fn History.push(mut h: History, entry: str) {
+    let t = entry.trim()
+    if t.is_empty() { return }
+    // Avoid consecutive duplicate entries
+    if !h.entries.is_empty() {
+        let last = h.entries[h.entries.len() - 1]
+        if last == entry { return }
+    }
+    h.entries.push(entry.clone())
+    if h.entries.len() > MAX_HISTORY {
+        let trimmed: Vec<str> = []
+        let j: u64 = h.entries.len() - MAX_HISTORY
+        while j < h.entries.len() {
+            trimmed.push(h.entries[j].clone())
+            j += 1
+        }
+        h.entries = trimmed
+    }
+}
+
+pub fn History.save(h: History) needs { std.sys.Fs } {
+    let path = match h.file_path {
+        .Some(p) => p.clone(),
+        .None => return,
+    }
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < h.entries.len() {
+        buf.push_str(escape_history_line(h.entries[i]))
+        buf.push_byte('\n')
+        i += 1
+    }
+    let _ = try {
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move buf))?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+priv fn run_stty(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("stty")
+    let tty_flag = if std.os.macos() { "-f" } else { "-F" }
+    std.sys.arg(mut cmd, tty_flag)
+    std.sys.arg(mut cmd, "/dev/tty")
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i += 1
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    match out.status {
+        std.sys.Exit.Code { code } => if code == 0u8 { .Some(out.stdout.trim()) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn read_one_byte() -> Option<u8> needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    let n = try {
+        std.sys.Stdio.read_in_max(mut b, 1u64)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if n == 0u64 { return .None }
+    .Some(b.view_of()[0])
+}
+
+/// Count UTF-8 code points in `buf[from..to]`.
+priv fn utf8_char_count(buf: Vec<u8>, from: u64, to: u64) -> u64 {
+    let count: u64 = 0
+    let i = from
+    while i < to && i < buf.len() {
+        // Count non-continuation bytes (`(b & 0xC0) != 0x80`)
+        if (buf[i] & 0xC0u8) != 0x80u8 {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+priv fn prev_utf8_boundary(buf: Vec<u8>, pos: u64) -> u64 {
+    if pos == 0 { return 0 }
+    let i = pos - 1
+    while i > 0 && (buf[i] & 0xC0u8) == 0x80u8 {
+        i -= 1
+    }
+    i
+}
+
+priv fn next_utf8_boundary(buf: Vec<u8>, pos: u64) -> u64 {
+    if pos >= buf.len() { return buf.len() }
+    let i = pos + 1
+    while i < buf.len() && (buf[i] & 0xC0u8) == 0x80u8 {
+        i += 1
+    }
+    i
+}
+
+priv fn buf_to_str(buf: Vec<u8>) -> str {
+    try {
+        std.text.from_utf8(buf)?
+    } catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+priv fn str_to_buf(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn insert_bytes(mut buf: Vec<u8>, pos: u64, bytes: Vec<u8>) -> u64 {
+    let out: Vec<u8> = Vec.with_capacity(buf.len() + bytes.len())
+    let i: u64 = 0
+    while i < pos && i < buf.len() {
+        out.push(buf[i])
+        i += 1
+    }
+    let j: u64 = 0
+    while j < bytes.len() {
+        out.push(bytes[j])
+        j += 1
+    }
+    let k = pos
+    while k < buf.len() {
+        out.push(buf[k])
+        k += 1
+    }
+    buf = out
+    pos + bytes.len()
+}
+
+priv fn delete_range(mut buf: Vec<u8>, start: u64, end: u64) {
+    let out: Vec<u8> = Vec.with_capacity(buf.len())
+    let i: u64 = 0
+    while i < buf.len() {
+        if i < start || i >= end {
+            out.push(buf[i])
+        }
+        i += 1
+    }
+    buf = out
+}
+
+priv fn redraw_line(prompt: str, buf: Vec<u8>, cursor: u64) needs { std.sys.Stdio } {
+    let line_str = buf_to_str(buf)
+    // Carriage return, print prompt + line, clear to EOL
+    blood_repl.ui.write_str("\r${prompt}${line_str}\x1b[K")
+    // Move cursor left if not at end of line
+    let tail_chars = utf8_char_count(buf, cursor, buf.len())
+    if tail_chars > 0 {
+        blood_repl.ui.write_str("\x1b[${tail_chars}D")
+    }
+}
+
+priv fn repl_commands_list() -> Vec<str> {
+    [
+        ":help",
+        ":type",
+        ":doc",
+        ":guide",
+        ":vars",
+        ":env",
+        ":code",
+        ":show",
+        ":undo",
+        ":clear",
+        ":reset",
+        ":load",
+        ":save",
+        ":time",
+        ":strict",
+        ":history",
+        ":quit",
+        ":exit",
+    ]
+}
+
+priv fn common_prefix(matches: Vec<str>) -> str {
+    if matches.is_empty() { return "" }
+    let first = matches[0]
+    let plen = first.len()
+    let i: u64 = 1
+    while i < matches.len() {
+        let cur = matches[i]
+        let limit = if cur.len() < plen { cur.len() } else { plen }
+        let k: u64 = 0
+        while k < limit && first.byte(k) == cur.byte(k) {
+            k += 1
+        }
+        plen = k
+        i += 1
+    }
+    "${first[0..plen]}"
+}
+
+priv fn try_tab_complete(prompt: str, mut buf: Vec<u8>, mut cursor: u64, symbols: Vec<str>) needs { std.sys.Stdio } {
+    let text = buf_to_str(buf)
+    if cursor > text.len() { return }
+    let prefix_full = "${text[0..cursor]}"
+    let trimmed_pre = prefix_full.trim()
+
+    // Case 1: completing a `:command` at start of line
+    if trimmed_pre.starts_with(":") && !trimmed_pre.contains(" ") {
+        let cmds = repl_commands_list()
+        let matches: Vec<str> = []
+        let i: u64 = 0
+        while i < cmds.len() {
+            if cmds[i].starts_with(trimmed_pre) {
+                matches.push(cmds[i].clone())
+            }
+            i += 1
+        }
+        if matches.len() == 1 {
+            let suffix = "${matches[0][trimmed_pre.len()..matches[0].len()]}"
+            cursor = insert_bytes(mut buf, cursor, str_to_buf(suffix))
+            redraw_line(prompt, buf, cursor)
+        } else if matches.len() > 1 {
+            let cp = common_prefix(matches)
+            if cp.len() > trimmed_pre.len() {
+                let suffix = "${cp[trimmed_pre.len()..cp.len()]}"
+                cursor = insert_bytes(mut buf, cursor, str_to_buf(suffix))
+                redraw_line(prompt, buf, cursor)
+            } else {
+                blood_repl.ui.write_str("\r\n${std.text.join(matches, "  ")}\r\n")
+                redraw_line(prompt, buf, cursor)
+            }
+        }
+        return
+    }
+
+    // Case 2: completing an identifier from session symbols
+    let word_start = cursor
+    while word_start > 0 && blood_repl.classify.is_ident_cont(buf[word_start - 1]) {
+        word_start -= 1
+    }
+    if word_start == cursor { return }
+    let word = "${text[word_start..cursor]}"
+    let matches: Vec<str> = []
+    let j: u64 = 0
+    while j < symbols.len() {
+        if symbols[j].starts_with(word) {
+            matches.push(symbols[j].clone())
+        }
+        j += 1
+    }
+    if matches.len() == 1 {
+        let suffix = "${matches[0][word.len()..matches[0].len()]}"
+        cursor = insert_bytes(mut buf, cursor, str_to_buf(suffix))
+        redraw_line(prompt, buf, cursor)
+    } else if matches.len() > 1 {
+        let cp = common_prefix(matches)
+        if cp.len() > word.len() {
+            let suffix = "${cp[word.len()..cp.len()]}"
+            cursor = insert_bytes(mut buf, cursor, str_to_buf(suffix))
+            redraw_line(prompt, buf, cursor)
+        } else {
+            blood_repl.ui.write_str("\r\n${std.text.join(matches, "  ")}\r\n")
+            redraw_line(prompt, buf, cursor)
+        }
+    }
+}
+
+/// Read one line in raw TTY mode with full cursor movement, history navigation, and Tab completion.
+/// Automatically restores original terminal settings via `defer` before returning.
+pub fn read_line_raw(
+    prompt: str,
+    history: History,
+    symbols: Vec<str>,
+) -> Option<ReadEvent> needs { std.sys.Stdio, std.sys.Process } {
+    let saved = match run_stty(["-g"]) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if run_stty(["raw", "-echo"]) is .None {
+        return .None
+    }
+    defer {
+        let _ = run_stty([saved])
+    }
+
+    let buf: Vec<u8> = []
+    let cursor: u64 = 0
+    let hist_len = history.entries.len()
+    let hist_idx = hist_len
+    let saved_draft = ""
+
+    redraw_line(prompt, buf, cursor)
+
+    while true {
+        let b = match read_one_byte() {
+            .Some(v) => v,
+            .None => {
+                blood_repl.ui.write_str("\r\n")
+                return .Some(ReadEvent.Eof)
+            }
+        }
+
+        // Enter (CR or LF)
+        if b == 13u8 || b == 10u8 {
+            blood_repl.ui.write_str("\r\n")
+            return .Some(ReadEvent.Line { text: buf_to_str(buf) })
+        }
+
+        // Ctrl-C
+        if b == 3u8 {
+            blood_repl.ui.write_str("^C\r\n")
+            return .Some(ReadEvent.Interrupted)
+        }
+
+        // Ctrl-D: EOF on empty line, otherwise delete char at cursor
+        if b == 4u8 {
+            if buf.is_empty() {
+                blood_repl.ui.write_str("\r\n")
+                return .Some(ReadEvent.Eof)
+            }
+            if cursor < buf.len() {
+                let next_c = next_utf8_boundary(buf, cursor)
+                delete_range(mut buf, cursor, next_c)
+                redraw_line(prompt, buf, cursor)
+            }
+            continue
+        }
+
+        // Backspace (DEL 0x7f or BS 0x08)
+        if b == 127u8 || b == 8u8 {
+            if cursor > 0 {
+                let prev_c = prev_utf8_boundary(buf, cursor)
+                delete_range(mut buf, prev_c, cursor)
+                cursor = prev_c
+                redraw_line(prompt, buf, cursor)
+            }
+            continue
+        }
+
+        // Ctrl-A: beginning of line
+        if b == 1u8 {
+            cursor = 0
+            redraw_line(prompt, buf, cursor)
+            continue
+        }
+
+        // Ctrl-E: end of line
+        if b == 5u8 {
+            cursor = buf.len()
+            redraw_line(prompt, buf, cursor)
+            continue
+        }
+
+        // Ctrl-B: left
+        if b == 2u8 {
+            if cursor > 0 {
+                cursor = prev_utf8_boundary(buf, cursor)
+                redraw_line(prompt, buf, cursor)
+            }
+            continue
+        }
+
+        // Ctrl-F: right
+        if b == 6u8 {
+            if cursor < buf.len() {
+                cursor = next_utf8_boundary(buf, cursor)
+                redraw_line(prompt, buf, cursor)
+            }
+            continue
+        }
+
+        // Ctrl-K: kill to end of line
+        if b == 11u8 {
+            if cursor < buf.len() {
+                delete_range(mut buf, cursor, buf.len())
+                redraw_line(prompt, buf, cursor)
+            }
+            continue
+        }
+
+        // Ctrl-U: kill to beginning of line
+        if b == 21u8 {
+            if cursor > 0 {
+                delete_range(mut buf, 0u64, cursor)
+                cursor = 0
+                redraw_line(prompt, buf, cursor)
+            }
+            continue
+        }
+
+        // Ctrl-W: kill previous word
+        if b == 23u8 {
+            if cursor > 0 {
+                let p = cursor
+                while p > 0 && buf[p - 1] == ' ' { p -= 1 }
+                while p > 0 && buf[p - 1] != ' ' { p -= 1 }
+                delete_range(mut buf, p, cursor)
+                cursor = p
+                redraw_line(prompt, buf, cursor)
+            }
+            continue
+        }
+
+        // Ctrl-L: clear screen
+        if b == 12u8 {
+            blood_repl.ui.write_str("\x1b[2J\x1b[H")
+            redraw_line(prompt, buf, cursor)
+            continue
+        }
+
+        // Tab: autocomplete
+        if b == 9u8 {
+            try_tab_complete(prompt, mut buf, mut cursor, symbols)
+            continue
+        }
+
+        // Escape sequences (arrows, Home, End, Delete)
+        if b == 27u8 {
+            let b1 = match read_one_byte() {
+                .Some(v) => v,
+                .None => continue,
+            }
+            if b1 == '[' {
+                let b2 = match read_one_byte() {
+                    .Some(v) => v,
+                    .None => continue,
+                }
+                if b2 == 'A' {
+                    // Up: previous history
+                    if hist_idx > 0 {
+                        if hist_idx == hist_len {
+                            saved_draft = buf_to_str(buf)
+                        }
+                        hist_idx -= 1
+                        buf = str_to_buf(history.entries[hist_idx])
+                        cursor = buf.len()
+                        redraw_line(prompt, buf, cursor)
+                    }
+                } else if b2 == 'B' {
+                    // Down: next history
+                    if hist_idx < hist_len {
+                        hist_idx += 1
+                        if hist_idx == hist_len {
+                            buf = str_to_buf(saved_draft)
+                        } else {
+                            buf = str_to_buf(history.entries[hist_idx])
+                        }
+                        cursor = buf.len()
+                        redraw_line(prompt, buf, cursor)
+                    }
+                } else if b2 == 'C' {
+                    // Right
+                    if cursor < buf.len() {
+                        cursor = next_utf8_boundary(buf, cursor)
+                        redraw_line(prompt, buf, cursor)
+                    }
+                } else if b2 == 'D' {
+                    // Left
+                    if cursor > 0 {
+                        cursor = prev_utf8_boundary(buf, cursor)
+                        redraw_line(prompt, buf, cursor)
+                    }
+                } else if b2 == 'H' {
+                    cursor = 0
+                    redraw_line(prompt, buf, cursor)
+                } else if b2 == 'F' {
+                    cursor = buf.len()
+                    redraw_line(prompt, buf, cursor)
+                } else if b2 >= '0' && b2 <= '9' {
+                    // Consume trailing `~` for sequences like Delete (`ESC [ 3 ~`)
+                    let b3 = read_one_byte()
+                    if b2 == '3' && b3 is .Some('~') {
+                        if cursor < buf.len() {
+                            let next_c = next_utf8_boundary(buf, cursor)
+                            delete_range(mut buf, cursor, next_c)
+                            redraw_line(prompt, buf, cursor)
+                        }
+                    } else if (b2 == '1' || b2 == '7') && b3 is .Some('~') {
+                        cursor = 0
+                        redraw_line(prompt, buf, cursor)
+                    } else if (b2 == '4' || b2 == '8') && b3 is .Some('~') {
+                        cursor = buf.len()
+                        redraw_line(prompt, buf, cursor)
+                    }
+                }
+            } else if b1 == 'O' {
+                let b2 = read_one_byte()
+                if b2 is .Some('H') {
+                    cursor = 0
+                    redraw_line(prompt, buf, cursor)
+                } else if b2 is .Some('F') {
+                    cursor = buf.len()
+                    redraw_line(prompt, buf, cursor)
+                }
+            }
+            continue
+        }
+
+        // Ignore other control chars
+        if b < 32u8 { continue }
+
+        // Printable ASCII or UTF-8 lead byte
+        let char_bytes: Vec<u8> = [b]
+        let extra: u64 = if b >= 0xF0u8 { 3u64 }
+            else if b >= 0xE0u8 { 2u64 }
+            else if b >= 0xC0u8 { 1u64 }
+            else { 0u64 }
+        let e: u64 = 0
+        while e < extra {
+            if read_one_byte() is .Some(cb) {
+                char_bytes.push(cb)
+            }
+            e += 1
+        }
+        cursor = insert_bytes(mut buf, cursor, char_bytes)
+        redraw_line(prompt, buf, cursor)
+    }
+    .Some(ReadEvent.Eof)
+}
+
+/// Read a line from a plain `StdinLineReader` (for piped stdin / non-TTY / tests).
+pub fn read_line_plain(mut reader: std.io.StdinLineReader) -> ReadEvent needs { std.sys.Stdio } {
+    let line = try {
+        reader.next_line()?
+    } catch {
+        std.sys.IoError { .. } => return ReadEvent.Eof
+        std.Malformed { .. } => return ReadEvent.Line { text: "" }
+        std.io.TooLong { .. } => return ReadEvent.Line { text: "" }
+    }
+    match line {
+        .Some(s) => ReadEvent.Line { text: s },
+        .None => ReadEvent.Eof,
+    }
+}

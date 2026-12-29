@@ -1,0 +1,750 @@
+namespace blood_repl.classify
+
+@derive(Copy, Eq)
+pub enum InputKind {
+    Empty,
+    Command,
+    Item,
+    Statement,
+    Expression,
+}
+
+pub fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+pub fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+pub fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Skip whitespace and `// ...` line comments starting at `pos`.
+pub fn skip_ws_and_comments(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    while i < n {
+        let b = s.byte(i)
+        if is_space(b) {
+            i += 1
+        } else if b == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+            i += 2
+            while i < n && s.byte(i) != '\n' {
+                i += 1
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Skip a raw string starting at `r` if valid (`r"..."`, `r#"..."#`, etc.).
+/// Returns `.Some(next_pos)` if a complete raw string was consumed,
+/// `.None` if it was not a raw string literal, or `next_pos == s.len() + 1` sentinel via helper.
+priv fn scan_raw_string_end(s: str, pos: u64) -> i64 {
+    let n = s.len()
+    if pos >= n || s.byte(pos) != 'r' { return -1i64 }
+    let j = pos + 1
+    let hashes: u64 = 0
+    while j < n && s.byte(j) == '#' {
+        hashes += 1
+        j += 1
+    }
+    if j >= n || s.byte(j) != '"' { return -1i64 }
+    // It is a raw string literal starting at j
+    j += 1
+    while j < n {
+        if s.byte(j) == '"' {
+            let k: u64 = 0
+            while k < hashes && j + 1 + k < n && s.byte(j + 1 + k) == '#' {
+                k += 1
+            }
+            if k == hashes {
+                return (j + 1 + hashes).to_i64()
+            }
+        }
+        j += 1
+    }
+    // Unclosed raw string
+    -2i64
+}
+
+/// Skip a triple-quoted string starting at `"""`. Returns next pos or -2 if unclosed.
+priv fn scan_triple_string_end(s: str, pos: u64) -> i64 {
+    let n = s.len()
+    let i = pos + 3
+    while i < n {
+        if i + 2 < n && s.byte(i) == '"' && s.byte(i + 1) == '"' && s.byte(i + 2) == '"' {
+            return (i + 3).to_i64()
+        }
+        if s.byte(i) == '\\' && i + 1 < n {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    -2i64
+}
+
+/// Skip a standard double-quoted string starting at `"`. Returns next pos or -2 if unclosed.
+priv fn scan_string_end(s: str, pos: u64) -> i64 {
+    let n = s.len()
+    let i = pos + 1
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' {
+            if i + 1 >= n { return -2i64 }
+            i += 2
+        } else if b == '"' {
+            return (i + 1).to_i64()
+        } else if b == '\n' {
+            return -2i64
+        } else {
+            i += 1
+        }
+    }
+    -2i64
+}
+
+/// Skip a char literal starting at `'`. Returns next pos or -1 if not a char literal.
+priv fn scan_char_end(s: str, pos: u64) -> i64 {
+    let n = s.len()
+    if pos >= n || s.byte(pos) != '\'' { return -1i64 }
+    let i = pos + 1
+    if i >= n { return -2i64 }
+    if s.byte(i) == '\\' {
+        i += 2
+        while i < n && s.byte(i) != '\'' && s.byte(i) != '\n' {
+            i += 1
+        }
+    } else {
+        i += 1
+        // Allow multi-byte UTF-8 char
+        while i < n && s.byte(i) >= 128u8 {
+            i += 1
+        }
+    }
+    if i < n && s.byte(i) == '\'' {
+        return (i + 1).to_i64()
+    }
+    -2i64
+}
+
+/// Determine whether a buffered REPL input is incomplete and needs more lines.
+pub fn needs_more_input(src: str) -> bool {
+    let trimmed = src.trim()
+    if trimmed.is_empty() { return false }
+    if trimmed.starts_with(":") { return false }
+
+    let n = src.len()
+    let i: u64 = 0
+    let braces: i64 = 0
+    let parens: i64 = 0
+    let brackets: i64 = 0
+    let last_sig_byte: u8 = 0u8
+    let prev_sig_byte: u8 = 0u8
+    let last_word = ""
+
+    while i < n {
+        let b = src.byte(i)
+        if is_space(b) {
+            i += 1
+            continue
+        }
+        // Line comment
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+            }
+            continue
+        }
+        // Raw string r"..." or r#"..."#
+        if b == 'r' {
+            let raw_end = scan_raw_string_end(src, i)
+            if raw_end == -2i64 { return true }
+            if raw_end >= 0i64 {
+                i = raw_end.to_u64()
+                prev_sig_byte = last_sig_byte
+                last_sig_byte = '"'
+                last_word = ""
+                continue
+            }
+        }
+        // Triple-quoted or regular string
+        if b == '"' {
+            let end_pos = if i + 2 < n && src.byte(i + 1) == '"' && src.byte(i + 2) == '"' {
+                scan_triple_string_end(src, i)
+            } else {
+                scan_string_end(src, i)
+            }
+            if end_pos == -2i64 { return true }
+            i = end_pos.to_u64()
+            prev_sig_byte = last_sig_byte
+            last_sig_byte = '"'
+            last_word = ""
+            continue
+        }
+        // Char literal
+        if b == '\'' {
+            let end_pos = scan_char_end(src, i)
+            if end_pos == -2i64 { return true }
+            if end_pos >= 0i64 {
+                i = end_pos.to_u64()
+                prev_sig_byte = last_sig_byte
+                last_sig_byte = '\''
+                last_word = ""
+                continue
+            }
+        }
+        // Identifier / keyword
+        if is_ident_start(b) {
+            let start = i
+            i += 1
+            while i < n && is_ident_cont(src.byte(i)) {
+                i += 1
+            }
+            last_word = "${src[start..i]}"
+            prev_sig_byte = last_sig_byte
+            last_sig_byte = src.byte(i - 1)
+            continue
+        }
+
+        if b == '{' { braces += 1 }
+        else if b == '}' { braces -= 1 }
+        else if b == '(' { parens += 1 }
+        else if b == ')' { parens -= 1 }
+        else if b == '[' { brackets += 1 }
+        else if b == ']' { brackets -= 1 }
+
+        prev_sig_byte = last_sig_byte
+        last_sig_byte = b
+        last_word = ""
+        i += 1
+    }
+
+    if braces > 0 || parens > 0 || brackets > 0 {
+        return true
+    }
+    // Standalone leading attribute(s) like `@derive(Copy, Eq, Show)` need the following item
+    if skip_attributes(src, 0) >= n {
+        return true
+    }
+    if last_sig_byte == '\\' {
+        return true
+    }
+    // Trailing continuation operators / keywords at depth 0
+    if last_sig_byte == '=' || last_sig_byte == ',' || last_sig_byte == '+' || last_sig_byte == '*' || last_sig_byte == '/' {
+        return true
+    }
+    if last_sig_byte == '>' && (prev_sig_byte == '-' || prev_sig_byte == '=') {
+        return true
+    }
+    if last_sig_byte == '&' && prev_sig_byte == '&' {
+        return true
+    }
+    if last_sig_byte == '|' && prev_sig_byte == '|' {
+        return true
+    }
+    if last_word == "else" || last_word == "where" {
+        return true
+    }
+    false
+}
+
+/// Strip trailing backslash continuations used for explicit multiline entry.
+pub fn normalize_continuations(src: str) -> str {
+    let lines = src.lines()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        let t = line.trim()
+        if t.ends_with("\\") && !t.starts_with("//") {
+            let trimmed_end = line.len()
+            let j = trimmed_end
+            while j > 0 && is_space(line.byte(j - 1)) {
+                j -= 1
+            }
+            if j > 0 && line.byte(j - 1) == '\\' {
+                out.push_str("${line[0..(j - 1)]}")
+                out.push_byte('\n')
+            } else {
+                out.push_str(line)
+                out.push_byte('\n')
+            }
+        } else {
+            out.push_str(line)
+            if i + 1 < lines.len() {
+                out.push_byte('\n')
+            }
+        }
+        i += 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => src.clone() }
+}
+
+/// Read an identifier starting at `pos` (returns `(word, next_pos)`).
+pub fn read_ident(s: str, pos: u64) -> (str, u64) {
+    let n = s.len()
+    if pos >= n || !is_ident_start(s.byte(pos)) {
+        return ("", pos)
+    }
+    let i = pos + 1
+    while i < n && is_ident_cont(s.byte(i)) {
+        i += 1
+    }
+    ("${s[pos..i]}", i)
+}
+
+/// Skip leading `@attr` / `@attr(...)` annotations starting at `pos`.
+pub fn skip_attributes(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = skip_ws_and_comments(s, pos)
+    while i < n && s.byte(i) == '@' {
+        i += 1
+        // Attribute path like `@derive` or `@std.Json`
+        while i < n && (is_ident_cont(s.byte(i)) || s.byte(i) == '.') {
+            i += 1
+        }
+        i = skip_ws_and_comments(s, i)
+        if i < n && s.byte(i) == '(' {
+            let depth: i64 = 1
+            i += 1
+            while i < n && depth > 0 {
+                let b = s.byte(i)
+                if b == '"' {
+                    let e = scan_string_end(s, i)
+                    if e < 0i64 { return n }
+                    i = e.to_u64()
+                } else {
+                    if b == '(' { depth += 1 }
+                    else if b == ')' { depth -= 1 }
+                    i += 1
+                }
+            }
+        }
+        i = skip_ws_and_comments(s, i)
+    }
+    i
+}
+
+/// Check if `src` contains a top-level (depth 0) assignment operator (`=`, `+=`, `-=`, etc.),
+/// excluding `==`, `!=`, `<=`, `>=`, `=>`.
+pub fn has_top_level_assignment(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    let braces: i64 = 0
+    let parens: i64 = 0
+    let brackets: i64 = 0
+
+    while i < n {
+        let b = s.byte(i)
+        if b == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+            i += 2
+            while i < n && s.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == 'r' {
+            let re = scan_raw_string_end(s, i)
+            if re >= 0i64 { i = re.to_u64(); continue }
+        }
+        if b == '"' {
+            let se = if i + 2 < n && s.byte(i + 1) == '"' && s.byte(i + 2) == '"' {
+                scan_triple_string_end(s, i)
+            } else {
+                scan_string_end(s, i)
+            }
+            if se < 0i64 { return false }
+            i = se.to_u64()
+            continue
+        }
+        if b == '\'' {
+            let ce = scan_char_end(s, i)
+            if ce >= 0i64 { i = ce.to_u64(); continue }
+        }
+        if b == '{' { braces += 1 }
+        else if b == '}' { braces -= 1 }
+        else if b == '(' { parens += 1 }
+        else if b == ')' { parens -= 1 }
+        else if b == '[' { brackets += 1 }
+        else if b == ']' { brackets -= 1 }
+        else if braces == 0 && parens == 0 && brackets == 0 && b == '=' {
+            let prev: u8 = if i > 0 { s.byte(i - 1) } else { 0u8 }
+            let next: u8 = if i + 1 < n { s.byte(i + 1) } else { 0u8 }
+            if next == '=' || next == '>' {
+                i += 2
+                continue
+            }
+            if prev == '!' || prev == '<' || prev == '>' || prev == '=' {
+                i += 1
+                continue
+            }
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Classify a complete REPL input as Empty, Command, Item, Statement, or Expression.
+pub fn classify_input(src: str) -> InputKind {
+    let trimmed = src.trim()
+    if trimmed.is_empty() { return .Empty }
+    if trimmed.starts_with(":") { return .Command }
+
+    let i = skip_ws_and_comments(src, 0)
+    if i >= src.len() { return .Empty }
+
+    // Leading attributes almost always introduce a top-level item (except `@overflow(wrap)` on exprs)
+    let after_attrs = skip_attributes(src, i)
+    let (kw, next_pos) = read_ident(src, after_attrs)
+
+    // Skip item modifiers: pub, priv, linear, shareable, extern
+    let cur_kw = kw.clone()
+    let cur_pos = next_pos
+    while cur_kw == "pub" || cur_kw == "priv" || cur_kw == "linear" || cur_kw == "shareable" || cur_kw == "extern" {
+        let p = skip_ws_and_comments(src, cur_pos)
+        let (w, np) = read_ident(src, p)
+        cur_kw = w
+        cur_pos = np
+    }
+
+    if cur_kw == "fn" || cur_kw == "struct" || cur_kw == "enum" || cur_kw == "trait"
+        || cur_kw == "impl" || cur_kw == "const" || cur_kw == "type"
+        || cur_kw == "service" || cur_kw == "layer" || cur_kw == "test" {
+        return .Item
+    }
+
+    if kw == "let" || kw == "for" || kw == "while" || kw == "defer" || kw == "errdefer" || kw == "assert" {
+        return .Statement
+    }
+
+    if has_top_level_assignment(src) {
+        return .Statement
+    }
+
+    .Expression
+}
+
+/// Read a qualified name like `Point.dist` or `Users.Live`.
+priv fn read_qual_ident(s: str, pos: u64) -> (str, u64) {
+    let n = s.len()
+    let i = skip_ws_and_comments(s, pos)
+    if i >= n || !is_ident_start(s.byte(i)) { return ("", i) }
+    let start = i
+    while i < n && (is_ident_cont(s.byte(i)) || s.byte(i) == '.') {
+        i += 1
+    }
+    // Strip trailing dot if any
+    while i > start && s.byte(i - 1) == '.' {
+        i -= 1
+    }
+    ("${s[start..i]}", i)
+}
+
+/// Extract a stable replacement key for a top-level item, so redefining `fn foo` replaces
+/// the old `fn foo` instead of producing a duplicate definition error.
+pub fn extract_item_key(src: str) -> Option<str> {
+    let i = skip_attributes(src, 0)
+    let (kw, pos) = read_ident(src, i)
+    let cur_kw = kw.clone()
+    let cur_pos = pos
+    while cur_kw == "pub" || cur_kw == "priv" || cur_kw == "linear" || cur_kw == "shareable" || cur_kw == "extern" {
+        let p = skip_ws_and_comments(src, cur_pos)
+        let (w, np) = read_ident(src, p)
+        cur_kw = w
+        cur_pos = np
+    }
+    if cur_kw == "fn" {
+        let (name, _) = read_qual_ident(src, cur_pos)
+        if !name.is_empty() { return .Some("fn:${name}") }
+    } else if cur_kw == "struct" || cur_kw == "enum" || cur_kw == "type" {
+        let (name, _) = read_qual_ident(src, cur_pos)
+        if !name.is_empty() { return .Some("type:${name}") }
+    } else if cur_kw == "trait" {
+        let (name, _) = read_qual_ident(src, cur_pos)
+        if !name.is_empty() { return .Some("trait:${name}") }
+    } else if cur_kw == "const" {
+        let (name, _) = read_qual_ident(src, cur_pos)
+        if !name.is_empty() { return .Some("const:${name}") }
+    } else if cur_kw == "service" {
+        let (name, _) = read_qual_ident(src, cur_pos)
+        if !name.is_empty() { return .Some("service:${name}") }
+    } else if cur_kw == "layer" {
+        let (name, _) = read_qual_ident(src, cur_pos)
+        if !name.is_empty() { return .Some("layer:${name}") }
+    } else if cur_kw == "impl" {
+        // Key by header before `{`
+        let p = skip_ws_and_comments(src, cur_pos)
+        let j = p
+        while j < src.len() && src.byte(j) != '{' {
+            j += 1
+        }
+        let hdr = "${src[p..j]}".trim()
+        if !hdr.is_empty() { return .Some("impl:${hdr}") }
+    }
+    .None
+}
+
+/// Extract display name of an item (e.g. `add`, `Point`, `PI`) for `:vars` and Tab completion.
+pub fn extract_item_name(src: str) -> Option<str> {
+    let i = skip_attributes(src, 0)
+    let (kw, pos) = read_ident(src, i)
+    let cur_kw = kw.clone()
+    let cur_pos = pos
+    while cur_kw == "pub" || cur_kw == "priv" || cur_kw == "linear" || cur_kw == "shareable" || cur_kw == "extern" {
+        let p = skip_ws_and_comments(src, cur_pos)
+        let (w, np) = read_ident(src, p)
+        cur_kw = w
+        cur_pos = np
+    }
+    if cur_kw == "fn" || cur_kw == "struct" || cur_kw == "enum" || cur_kw == "type"
+        || cur_kw == "trait" || cur_kw == "const" || cur_kw == "service" || cur_kw == "layer" {
+        let (name, _) = read_qual_ident(src, cur_pos)
+        if !name.is_empty() { return .Some(name) }
+    }
+    .None
+}
+
+/// Extract the variable name from a simple `let name ...` statement.
+pub fn extract_let_name(src: str) -> Option<str> {
+    let i = skip_ws_and_comments(src, 0)
+    let (kw, pos) = read_ident(src, i)
+    if kw != "let" { return .None }
+    let p = skip_ws_and_comments(src, pos)
+    let (name, _) = read_ident(src, p)
+    if name.is_empty() || name == "_" { return .None }
+    .Some(name)
+}
+
+/// Rewrite a simple untyped `let name = expr` into `let name: <default_ty> = expr`.
+/// Returns `.None` if the `let` already has a type annotation or is a pattern `let`.
+pub fn rewrite_untyped_let(src: str, default_ty: str) -> Option<str> {
+    let i = skip_ws_and_comments(src, 0)
+    let (kw, pos) = read_ident(src, i)
+    if kw != "let" { return .None }
+    let name_start = skip_ws_and_comments(src, pos)
+    let (name, name_end) = read_ident(src, name_start)
+    if name.is_empty() { return .None }
+    let after_name = skip_ws_and_comments(src, name_end)
+    if after_name >= src.len() { return .None }
+    if src.byte(after_name) != '=' {
+        // Already annotated (`:`) or complex pattern
+        return .None
+    }
+    // Ensure it's `=`, not `==`
+    if after_name + 1 < src.len() && src.byte(after_name + 1) == '=' {
+        return .None
+    }
+    let prefix = "${src[0..name_end]}"
+    let suffix = "${src[name_end..src.len()]}"
+    .Some("${prefix}: ${default_ty}${suffix}")
+}
+
+/// Check if an expression is a pure display/output call that should NOT be replayed on future turns.
+pub fn is_output_call(src: str) -> bool {
+    let t = src.trim()
+    t.starts_with("println(")
+        || t.starts_with("print(")
+        || t.starts_with("show(")
+        || t.starts_with("dbg(")
+        || t.starts_with("std.sys.Stdio.write_out(")
+        || t.starts_with("std.sys.Stdio.eprintln(")
+        || t.starts_with("std.sys.Stdio.write_err_bytes(")
+}
+
+/// Decide whether an evaluated expression should be persisted in session statements
+/// so its side effects (mutations / moves) survive across turns.
+pub fn should_persist_expr(src: str, result_is_unit: bool) -> bool {
+    if is_output_call(src) { return false }
+    if result_is_unit { return true }
+    let t = src.trim()
+    // Explicit mut or move argument
+    if t.contains("(mut ") || t.contains(", mut ") || t.contains("(move ") || t.contains(", move ") {
+        return true
+    }
+    // Common mutating collection/value methods that also return a value
+    if t.contains(".pop(") || t.contains(".insert(") || t.contains(".remove(")
+        || t.contains(".shift_remove(") || t.contains(".replace(") || t.contains(".take(")
+        || t.contains(".push(") || t.contains(".clear(") || t.contains(".sort(")
+        || t.contains(".sort_by(") || t.contains(".retain(") || t.contains(".truncate(")
+        || t.contains(".append") || t.contains(".set(") || t.contains(".update(")
+        || t.contains(".swap(") || t.contains(".reverse(") || t.contains(".drain") {
+        return true
+    }
+    false
+}
+
+/// Collect custom error type names mentioned in `fails { ... }` clauses of user items,
+/// so `main()` can propagate them with `?` at the prompt.
+pub fn collect_custom_errors(items: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < items.len() {
+        let src = items[i]
+        let n = src.len()
+        let pos: u64 = 0
+        while pos < n {
+            if src.byte(pos) == '/' && pos + 1 < n && src.byte(pos + 1) == '/' {
+                pos += 2
+                while pos < n && src.byte(pos) != '\n' { pos += 1 }
+                continue
+            }
+            if src.byte(pos) == '"' {
+                let se = scan_string_end(src, pos)
+                if se < 0i64 { break }
+                pos = se.to_u64()
+                continue
+            }
+            if is_ident_start(src.byte(pos)) {
+                let (w, np) = read_ident(src, pos)
+                pos = np
+                if w == "fails" {
+                    let p = skip_ws_and_comments(src, pos)
+                    if p < n && src.byte(p) == '{' {
+                        p += 1
+                        while p < n && src.byte(p) != '}' {
+                            p = skip_ws_and_comments(src, p)
+                            if p < n && src.byte(p) == '}' { break }
+                            let (ename, ep) = read_qual_ident(src, p)
+                            if !ename.is_empty() {
+                                // Skip single-letter generic error params like `E`
+                                let is_single_upper = ename.len() == 1
+                                    && ename.byte(0) >= 'A' && ename.byte(0) <= 'Z'
+                                if !is_single_upper && !seen.contains(ename) {
+                                    let _ = seen.insert(ename.clone())
+                                    out.push(move ename)
+                                }
+                                p = ep
+                            } else {
+                                p += 1
+                            }
+                            p = skip_ws_and_comments(src, p)
+                            if p < n && src.byte(p) == ',' { p += 1 }
+                        }
+                        if p < n && src.byte(p) == '}' { p += 1 }
+                        pos = p
+                    }
+                }
+            } else {
+                pos += 1
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Split a `.blood` file into individual top-level declarations (skipping `namespace ...`)
+/// for `:load <file.blood>`.
+pub fn split_blood_file(src: str) -> Vec<str> {
+    let chunks: Vec<str> = []
+    let n = src.len()
+    let i = skip_ws_and_comments(src, 0)
+
+    while i < n {
+        let start = i
+        let (first_kw, kw_end) = read_ident(src, i)
+        if first_kw == "namespace" {
+            // Skip entire namespace line
+            let p = kw_end
+            while p < n && src.byte(p) != '\n' { p += 1 }
+            i = skip_ws_and_comments(src, p)
+            continue
+        }
+
+        // Scan forward until we finish one top-level item:
+        // Either a balanced `{ ... }` block, or a line-terminated item like `const X: i64 = 5` / `type Foo = ...`.
+        let p = i
+        let braces: i64 = 0
+        let parens: i64 = 0
+        let brackets: i64 = 0
+        let saw_brace = false
+
+        while p < n {
+            let b = src.byte(p)
+            if b == '/' && p + 1 < n && src.byte(p + 1) == '/' {
+                p += 2
+                while p < n && src.byte(p) != '\n' { p += 1 }
+                continue
+            }
+            if b == 'r' {
+                let re = scan_raw_string_end(src, p)
+                if re >= 0i64 { p = re.to_u64(); continue }
+            }
+            if b == '"' {
+                let se = if p + 2 < n && src.byte(p + 1) == '"' && src.byte(p + 2) == '"' {
+                    scan_triple_string_end(src, p)
+                } else {
+                    scan_string_end(src, p)
+                }
+                if se < 0i64 { p = n; break }
+                p = se.to_u64()
+                continue
+            }
+            if b == '\'' {
+                let ce = scan_char_end(src, p)
+                if ce >= 0i64 { p = ce.to_u64(); continue }
+            }
+            if b == '{' {
+                braces += 1
+                saw_brace = true
+            } else if b == '}' {
+                braces -= 1
+                p += 1
+                if saw_brace && braces == 0 && parens == 0 && brackets == 0 {
+                    // Do not split after `needs { ... }` or `fails { ... }` before the item body `{ ... }`
+                    let peek = skip_ws_and_comments(src, p)
+                    let continues = if peek < n {
+                        if src.byte(peek) == '{' {
+                            true
+                        } else {
+                            let (nw, _) = read_ident(src, peek)
+                            nw == "fails" || nw == "needs" || nw == "where" || nw == "requires" || nw == "ensures"
+                        }
+                    } else {
+                        false
+                    }
+                    if !continues {
+                        break
+                    }
+                }
+                continue
+            } else if b == '(' {
+                parens += 1
+            } else if b == ')' {
+                parens -= 1
+            } else if b == '[' {
+                brackets += 1
+            } else if b == ']' {
+                brackets -= 1
+            } else if b == '\n' && braces == 0 && parens == 0 && brackets == 0 && !saw_brace {
+                // Check if we're still on leading attributes or if this was a single-line decl
+                let so_far = "${src[start..p]}".trim()
+                let after_attr_pos = skip_attributes(so_far, 0)
+                if after_attr_pos < so_far.len() {
+                    // Check if next non-space token starts with `{` (brace on next line) or continuation
+                    let peek = skip_ws_and_comments(src, p + 1)
+                    let starts_brace = peek < n && src.byte(peek) == '{'
+                    if !starts_brace && !needs_more_input(so_far) {
+                        p += 1
+                        break
+                    }
+                }
+            }
+            p += 1
+        }
+
+        let piece = "${src[start..p]}".trim()
+        if !piece.is_empty() && !piece.starts_with("namespace ") {
+            chunks.push(move piece)
+        }
+        i = skip_ws_and_comments(src, p)
+    }
+    chunks
+}

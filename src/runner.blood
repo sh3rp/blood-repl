@@ -1,0 +1,536 @@
+namespace blood_repl.runner
+
+pub struct Workspace {
+    root_dir: str,
+    src_file: str,
+    db_dir: str,
+    blood_bin: str,
+}
+
+pub struct EvalOutcome {
+    ok: bool,
+    stdout: str,
+    stderr: str,
+    value: Option<str>,
+    non_show_type: Option<str>,
+    info: Option<str>,
+    elapsed_ms: u64,
+}
+
+pub fn find_blood_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOOD_BIN") is .Some(p) {
+        if !p.is_empty() { return p }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let cand = "${home}/.blood/bin/blood"
+        let has_it = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+        if has_it { return cand }
+    }
+    "blood"
+}
+
+pub fn blood_version(blood_bin: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(blood_bin)
+    std.sys.arg(mut cmd, "--version")
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    out.stdout.trim()
+}
+
+pub fn Workspace.create() -> Workspace needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let blood_bin = find_blood_bin()
+    let tmp_base = match std.sys.Env.var("TMPDIR") {
+        .Some(d) => if d.is_empty() { "/tmp" } else { d },
+        .None => "/tmp",
+    }
+    let clean_base = if tmp_base.ends_with("/") && tmp_base.len() > 1 {
+        "${tmp_base[0..(tmp_base.len() - 1)]}"
+    } else {
+        tmp_base
+    }
+    let pid = std.sys.Process.pid()
+    let (_, seed) = std.sys.Fs.temp_seed("blood_repl")
+    let root_dir = "${clean_base}/blood-repl-${pid}-${seed}"
+    let src_dir = "${root_dir}/src"
+    let src_file = "${src_dir}/session.blood"
+    let db_dir = "${root_dir}/.db"
+
+    std.sys.Fs.make_dir_all(src_dir)?
+    let pkg_src = "Package {\n    name: \"repl_session\",\n    entry: \"repl_session.main\",\n    src: \"src\",\n}\n"
+    std.sys.Fs.write("${root_dir}/package.blood", std.bytes.of_str(pkg_src))?
+
+    Workspace { root_dir, src_file, db_dir, blood_bin }
+}
+
+pub fn Workspace.cleanup(ws: Workspace) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(ws.root_dir)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+/// Remove noisy cache/sandbox warnings from compiler stderr and simplify internal session names.
+pub fn clean_diagnostics(raw: str) -> str {
+    let lines = raw.lines()
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if line.contains("shared object cache lease unavailable")
+            || line.contains("automatic cache prune skipped") {
+            i += 1
+            continue
+        }
+        let cleaned = line
+            .replace("repl_session.", "")
+            .replace("src/session.blood", "<repl>")
+        out.push(move cleaned)
+        i += 1
+    }
+    std.text.join(out, "\n").trim()
+}
+
+/// Extract text after a sentinel line (`<sentinel>\n`) if present; otherwise return all text.
+pub fn after_sentinel(text: str, sentinel: str) -> str {
+    let needle = "${sentinel}\n"
+    let pos = try {
+        text.find(needle)?
+    } catch {
+        NotFound => return text.clone()
+    }
+    let start = pos + needle.len()
+    "${text[start..text.len()]}"
+}
+
+/// Extract `(user_stdout, Option<shown_value>)` from post-sentinel stdout.
+pub fn split_stdout_and_value(post_stdout: str) -> (str, Option<str>) {
+    let vs = blood_repl.session.VAL_START
+    let ve = blood_repl.session.VAL_END
+    let start_pos = try {
+        post_stdout.find(vs)?
+    } catch {
+        NotFound => return (post_stdout.clone(), .None)
+    }
+    let val_begin = start_pos + vs.len()
+    let end_pos = try {
+        post_stdout.find_from(ve, val_begin)?
+    } catch {
+        NotFound => return (post_stdout.clone(), .None)
+    }
+    let before = "${post_stdout[0..start_pos]}"
+    let val = "${post_stdout[val_begin..end_pos]}"
+    let after_end = end_pos + ve.len()
+    let rest = if after_end < post_stdout.len() && post_stdout.byte(after_end) == '\n' {
+        "${post_stdout[(after_end + 1)..post_stdout.len()]}"
+    } else {
+        "${post_stdout[after_end..post_stdout.len()]}"
+    }
+    let combined = "${before}${rest}"
+    (combined, .Some(val))
+}
+
+/// Extract type `T` from diagnostic `no impl of \`std.Show\` for \`T\``.
+pub fn extract_no_show_type(diag: str) -> Option<str> {
+    let marker = "no impl of `std.Show` for `"
+    let pos = try {
+        diag.find(marker)?
+    } catch {
+        NotFound => return .None
+    }
+    let start = pos + marker.len()
+    let end = try {
+        diag.find_from("`", start)?
+    } catch {
+        NotFound => return .None
+    }
+    let ty = "${diag[start..end]}".replace("repl_session.", "")
+    if ty.is_empty() { .None } else { .Some(ty) }
+}
+
+/// Extract inferred type `T` from type probe diagnostic `expected \`...__ReplTypeProbe\`, found \`T\``.
+pub fn extract_probed_type(diag: str) -> Option<str> {
+    let marker = "__ReplTypeProbe`, found `"
+    let pos = try {
+        diag.find(marker)?
+    } catch {
+        NotFound => return .None
+    }
+    let start = pos + marker.len()
+    let end = try {
+        diag.find_from("`", start)?
+    } catch {
+        NotFound => return .None
+    }
+    let ty = "${diag[start..end]}".replace("repl_session.", "")
+    if ty.is_empty() { .None } else { .Some(ty) }
+}
+
+priv fn is_untyped_literal_error(diag: str) -> bool {
+    diag.contains("rejected untyped_literal:")
+}
+
+priv fn is_float_literal_error(diag: str) -> bool {
+    diag.contains("float literal has no type")
+}
+
+priv fn write_session_source(ws: Workspace, src: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(ws.src_file, std.bytes.of_str(src))?
+}
+
+priv fn run_blood_cmd(ws: Workspace, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(ws.blood_bin)
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i += 1
+    }
+    std.sys.in_dir(mut cmd, ws.root_dir)
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+priv fn make_io_error(msg: str) -> EvalOutcome {
+    EvalOutcome {
+        ok: false,
+        stdout: "",
+        stderr: msg.clone(),
+        value: .None,
+        non_show_type: .None,
+        info: .None,
+        elapsed_ms: 0u64,
+    }
+}
+
+/// Evaluate a top-level declaration (`fn`, `struct`, `enum`, `const`, `trait`, `impl`, etc.).
+pub fn eval_item(ws: Workspace, mut sess: blood_repl.session.Session, code: str) -> EvalOutcome needs { std.sys.Fs, std.sys.Process } {
+    let replaced = sess.push_item(code)
+    let src = sess.render_program(blood_repl.session.EvalMode.CheckOnly)
+    let wrote = try {
+        write_session_source(ws, src)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        let _ = sess.undo()
+        return make_io_error("Failed to write temporary REPL session file.")
+    }
+
+    let out = try {
+        run_blood_cmd(ws, ["check", "--no-color", "--db", ws.db_dir.clone()])?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = sess.undo()
+            return make_io_error("Failed to invoke `${ws.blood_bin} check`.")
+        }
+    }
+
+    if !exit_ok(out.status) {
+        let _ = sess.undo()
+        let combined = if out.stderr.trim().is_empty() { out.stdout } else { "${out.stdout}\n${out.stderr}" }
+        return EvalOutcome {
+            ok: false,
+            stdout: "",
+            stderr: clean_diagnostics(combined),
+            value: .None,
+            non_show_type: .None,
+            info: .None,
+            elapsed_ms: out.elapsed_ms,
+        }
+    }
+
+    sess.turn += 1
+    let verb = if replaced { "redefined" } else { "defined" }
+    let info: Option<str> = match blood_repl.classify.extract_item_name(code) {
+        .Some(nm) => .Some("${verb} ${nm}"),
+        .None => .Some("${verb} item"),
+    }
+    EvalOutcome {
+        ok: true,
+        stdout: "",
+        stderr: "",
+        value: .None,
+        non_show_type: .None,
+        info: move info,
+        elapsed_ms: out.elapsed_ms,
+    }
+}
+
+priv fn run_with_mode(ws: Workspace, sess: blood_repl.session.Session, mode: blood_repl.session.EvalMode) -> (bool, str, str, u64) needs { std.sys.Fs, std.sys.Process } {
+    let src = sess.render_program(mode)
+    let wrote = try {
+        write_session_source(ws, src)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        return (false, "", "Failed to write temporary REPL session file.", 0u64)
+    }
+    let out = try {
+        run_blood_cmd(ws, ["run", "--dev", "--no-color", "--db", ws.db_dir.clone()])?
+    } catch {
+        std.sys.IoError { .. } => return (false, "", "Failed to invoke `${ws.blood_bin} run`.", 0u64)
+    }
+    (exit_ok(out.status), out.stdout, out.stderr, out.elapsed_ms)
+}
+
+/// Evaluate a statement (`let ...`, assignment, `for`, `while`, `assert`, etc.).
+pub fn eval_statement(ws: Workspace, mut sess: blood_repl.session.Session, code: str) -> EvalOutcome needs { std.sys.Fs, std.sys.Process } {
+    let active_code = code.clone()
+    let (ok, stdout, stderr, elapsed_ms) = run_with_mode(ws, sess, blood_repl.session.EvalMode.RunStmt { code: active_code.clone() })
+    let total_ms = elapsed_ms
+    let final_ok = ok
+    let final_out = stdout
+    let final_err = stderr
+
+    // Friendly fallback for untyped `let x = 10` / `let x = 3.14` unless in --strict mode
+    if !final_ok && !sess.strict {
+        let diag_all = "${final_out}\n${final_err}"
+        if is_untyped_literal_error(diag_all) {
+            let ty = if is_float_literal_error(diag_all) { "f64" } else { "i64" }
+            if blood_repl.classify.rewrite_untyped_let(code, ty) is .Some(rewritten) {
+                let (ok2, out2, err2, ms2) = run_with_mode(ws, sess, blood_repl.session.EvalMode.RunStmt { code: rewritten.clone() })
+                total_ms += ms2
+                if ok2 {
+                    active_code = rewritten
+                    final_ok = true
+                    final_out = out2
+                    final_err = err2
+                }
+            }
+        }
+    }
+
+    if !final_ok {
+        let post_out = after_sentinel(final_out, blood_repl.session.OUT_SENTINEL)
+        let had_runtime = final_out.contains(blood_repl.session.OUT_SENTINEL)
+        let diag = if had_runtime {
+            clean_diagnostics(after_sentinel(final_err, blood_repl.session.ERR_SENTINEL))
+        } else {
+            clean_diagnostics("${final_out}\n${final_err}")
+        }
+        return EvalOutcome {
+            ok: false,
+            stdout: if had_runtime { post_out } else { "" },
+            stderr: diag,
+            value: .None,
+            non_show_type: .None,
+            info: .None,
+            elapsed_ms: total_ms,
+        }
+    }
+
+    sess.push_stmt(active_code)
+    sess.turn += 1
+    let user_out = after_sentinel(final_out, blood_repl.session.OUT_SENTINEL)
+    let user_err = clean_diagnostics(after_sentinel(final_err, blood_repl.session.ERR_SENTINEL))
+    EvalOutcome {
+        ok: true,
+        stdout: user_out,
+        stderr: user_err,
+        value: .None,
+        non_show_type: .None,
+        info: .None,
+        elapsed_ms: total_ms,
+    }
+}
+
+/// Evaluate an expression, printing its `std.Show` value (or gracefully handling non-`Show` types).
+pub fn eval_expression(ws: Workspace, mut sess: blood_repl.session.Session, code: str) -> EvalOutcome needs { std.sys.Fs, std.sys.Process } {
+    let (ok, stdout, stderr, elapsed_ms) = run_with_mode(ws, sess, blood_repl.session.EvalMode.EvalShow { code: code.clone() })
+    let total_ms = elapsed_ms
+    let final_ok = ok
+    let final_out = stdout
+    let final_err = stderr
+    let non_show_ty: Option<str> = .None
+
+    if !final_ok {
+        let diag_all = "${final_out}\n${final_err}"
+        // Fallback 1: untyped numeric literal (`1 + 2`, `3.14`) -> default to i64 / f64
+        if !sess.strict && is_untyped_literal_error(diag_all) {
+            let ty = if is_float_literal_error(diag_all) { "f64" } else { "i64" }
+            let (ok2, out2, err2, ms2) = run_with_mode(
+                ws,
+                sess,
+                blood_repl.session.EvalMode.EvalTypedShow { code: code.clone(), ty },
+            )
+            total_ms += ms2
+            if ok2 {
+                final_ok = true
+                final_out = out2
+                final_err = err2
+            }
+        }
+        // Fallback 2: expression type doesn't implement `std.Show` -> evaluate without show
+        if !final_ok {
+            if extract_no_show_type(diag_all) is .Some(ty_name) {
+                let (ok3, out3, err3, ms3) = run_with_mode(
+                    ws,
+                    sess,
+                    blood_repl.session.EvalMode.EvalNoShow { code: code.clone() },
+                )
+                total_ms += ms3
+                if ok3 {
+                    final_ok = true
+                    final_out = out3
+                    final_err = err3
+                    non_show_ty = .Some(ty_name)
+                }
+            }
+        }
+    }
+
+    if !final_ok {
+        let had_runtime = final_out.contains(blood_repl.session.OUT_SENTINEL)
+        let post_out = if had_runtime {
+            after_sentinel(final_out, blood_repl.session.OUT_SENTINEL)
+        } else {
+            ""
+        }
+        let diag = if had_runtime {
+            clean_diagnostics(after_sentinel(final_err, blood_repl.session.ERR_SENTINEL))
+        } else {
+            clean_diagnostics("${final_out}\n${final_err}")
+        }
+        return EvalOutcome {
+            ok: false,
+            stdout: post_out,
+            stderr: diag,
+            value: .None,
+            non_show_type: .None,
+            info: .None,
+            elapsed_ms: total_ms,
+        }
+    }
+
+    let post_out = after_sentinel(final_out, blood_repl.session.OUT_SENTINEL)
+    let (user_out, shown_val) = split_stdout_and_value(post_out)
+    let user_err = clean_diagnostics(after_sentinel(final_err, blood_repl.session.ERR_SENTINEL))
+
+    let result_is_unit = match shown_val {
+        .Some(v) => v == "()" && !code.trim().starts_with("\""),
+        .None => false,
+    }
+
+    // Persist expressions that mutate session state (e.g. `v.push(1)`, `s.insert("a")`, `inc(mut x)`)
+    if blood_repl.classify.should_persist_expr(code, result_is_unit) {
+        if result_is_unit {
+            sess.push_stmt(code)
+        } else {
+            sess.push_stmt("let _ = (${code})")
+        }
+    }
+
+    sess.turn += 1
+    let display_val: Option<str> = if result_is_unit { .None } else { shown_val }
+    EvalOutcome {
+        ok: true,
+        stdout: user_out,
+        stderr: user_err,
+        value: move display_val,
+        non_show_type: move non_show_ty,
+        info: .None,
+        elapsed_ms: total_ms,
+    }
+}
+
+/// Probe the compiler-inferred type of an expression (`:type <expr>`).
+pub fn probe_type(ws: Workspace, sess: blood_repl.session.Session, expr: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let src = sess.render_program(blood_repl.session.EvalMode.TypeProbe { code: expr.clone() })
+    let wrote = try {
+        write_session_source(ws, src)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote { return .Err("Failed to write temporary REPL session file.") }
+
+    let out = try {
+        run_blood_cmd(ws, ["check", "--no-color", "--db", ws.db_dir.clone()])?
+    } catch {
+        std.sys.IoError { .. } => return .Err("Failed to invoke `${ws.blood_bin} check`.")
+    }
+
+    let combined = "${out.stdout}\n${out.stderr}"
+    if extract_probed_type(combined) is .Some(ty) {
+        if ty.starts_with("?") {
+            if is_float_literal_error(combined) {
+                return .Ok("{float} (defaults to f64)")
+            }
+            return .Ok("{integer} (defaults to i64)")
+        }
+        return .Ok(ty)
+    }
+    if is_untyped_literal_error(combined) {
+        if is_float_literal_error(combined) {
+            return .Ok("{float} (defaults to f64)")
+        }
+        return .Ok("{integer} (defaults to i64)")
+    }
+    .Err(clean_diagnostics(combined))
+}
+
+/// Show signature & docs for a symbol (`:doc <symbol>`).
+pub fn lookup_doc(ws: Workspace, sess: blood_repl.session.Session, symbol: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    // Sync current session source first so user-defined symbols are visible in the store
+    let src = sess.render_program(blood_repl.session.EvalMode.CheckOnly)
+    let _ = try {
+        write_session_source(ws, src)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+
+    let targets: Vec<str> = [symbol.clone(), "repl_session.${symbol}"]
+    let i: u64 = 0
+    while i < targets.len() {
+        let target = targets[i]
+        let out = try {
+            run_blood_cmd(ws, ["show", "--docs", "--no-color", "--db", ws.db_dir.clone(), target.clone()])?
+        } catch {
+            std.sys.IoError { .. } => return .Err("Failed to invoke `${ws.blood_bin} show`.")
+        }
+        if exit_ok(out.status) && !out.stdout.trim().is_empty() {
+            return .Ok(clean_diagnostics(out.stdout))
+        }
+        let sig_out = try {
+            run_blood_cmd(ws, ["show", "--sig", "--no-color", "--db", ws.db_dir.clone(), target.clone()])?
+        } catch {
+            std.sys.IoError { .. } => return .Err("Failed to invoke `${ws.blood_bin} show`.")
+        }
+        if exit_ok(sig_out.status) && !sig_out.stdout.trim().is_empty() {
+            return .Ok(clean_diagnostics(sig_out.stdout))
+        }
+        i += 1
+    }
+    .Err("No symbol found for `${symbol}`.")
+}
+
+/// Run `blood guide [topic]`.
+pub fn run_guide(ws: Workspace, topic: str) -> Result<str, str> needs { std.sys.Process } {
+    let args: Vec<str> = if topic.trim().is_empty() {
+        ["guide"]
+    } else {
+        ["guide", topic.trim()]
+    }
+    let out = try {
+        run_blood_cmd(ws, args)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("Failed to invoke `${ws.blood_bin} guide`.")
+    }
+    if exit_ok(out.status) {
+        .Ok(out.stdout.trim())
+    } else {
+        .Err(clean_diagnostics("${out.stdout}\n${out.stderr}"))
+    }
+}

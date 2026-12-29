@@ -1,0 +1,217 @@
+namespace blood_repl.tests
+
+test "multiline completeness detection" {
+    assert !blood_repl.classify.needs_more_input("")
+    assert !blood_repl.classify.needs_more_input("1 + 2")
+    assert !blood_repl.classify.needs_more_input(":help")
+    assert !blood_repl.classify.needs_more_input("std.num.parse_i64(\"42\")?")
+    assert !blood_repl.classify.needs_more_input("fn add(a: i64, b: i64) -> i64 { a + b }")
+    assert !blood_repl.classify.needs_more_input("let s = \"brace { inside string\"")
+    assert !blood_repl.classify.needs_more_input("let x = 1 // comment with { open brace")
+    assert !blood_repl.classify.needs_more_input("let r = r#\"raw { string\"#")
+
+    assert blood_repl.classify.needs_more_input("fn add(a: i64, b: i64) -> i64 {")
+    assert blood_repl.classify.needs_more_input("let v = [1, 2,")
+    assert blood_repl.classify.needs_more_input("foo(1, 2")
+    assert blood_repl.classify.needs_more_input("let x =")
+    assert blood_repl.classify.needs_more_input("if true { 1 } else")
+    assert blood_repl.classify.needs_more_input("let s = \"\"\"\nhello")
+    assert !blood_repl.classify.needs_more_input("let s = \"\"\"\nhello\n\"\"\"")
+    assert blood_repl.classify.needs_more_input("1 + \\")
+    assert blood_repl.classify.needs_more_input("@derive(Copy, Eq, Show)")
+    assert !blood_repl.classify.needs_more_input("@derive(Copy, Eq, Show)\nstruct Point { x: i64, y: i64 }")
+}
+
+test "input classification" {
+    assert blood_repl.classify.classify_input("   ") == blood_repl.classify.InputKind.Empty
+    assert blood_repl.classify.classify_input("// only a comment") == blood_repl.classify.InputKind.Empty
+    assert blood_repl.classify.classify_input(":type 1 + 2") == blood_repl.classify.InputKind.Command
+
+    assert blood_repl.classify.classify_input("fn add(a: i64, b: i64) -> i64 { a + b }") == blood_repl.classify.InputKind.Item
+    assert blood_repl.classify.classify_input("pub fn hi() -> str { \"hi\" }") == blood_repl.classify.InputKind.Item
+    assert blood_repl.classify.classify_input("@derive(Copy, Eq, Show)\nstruct Point { x: i64, y: i64 }") == blood_repl.classify.InputKind.Item
+    assert blood_repl.classify.classify_input("linear struct Lock { id: u64 }") == blood_repl.classify.InputKind.Item
+    assert blood_repl.classify.classify_input("enum Color { Red, Blue }") == blood_repl.classify.InputKind.Item
+    assert blood_repl.classify.classify_input("const MAX: i64 = 100") == blood_repl.classify.InputKind.Item
+    assert blood_repl.classify.classify_input("impl std.Show for Point { fn show(p: Point, mut s: str) { s.push(\"P\") } }") == blood_repl.classify.InputKind.Item
+
+    assert blood_repl.classify.classify_input("let x = 42") == blood_repl.classify.InputKind.Statement
+    assert blood_repl.classify.classify_input("x = 10") == blood_repl.classify.InputKind.Statement
+    assert blood_repl.classify.classify_input("x += 5") == blood_repl.classify.InputKind.Statement
+    assert blood_repl.classify.classify_input("for i in 0..3 { println(\"hi\") }") == blood_repl.classify.InputKind.Statement
+    assert blood_repl.classify.classify_input("while x > 0 { x -= 1 }") == blood_repl.classify.InputKind.Statement
+    assert blood_repl.classify.classify_input("assert x == 10") == blood_repl.classify.InputKind.Statement
+
+    assert blood_repl.classify.classify_input("1 + 2") == blood_repl.classify.InputKind.Expression
+    assert blood_repl.classify.classify_input("x == 10") == blood_repl.classify.InputKind.Expression
+    assert blood_repl.classify.classify_input("if x == 10 { 1 } else { 2 }") == blood_repl.classify.InputKind.Expression
+    assert blood_repl.classify.classify_input("{ let a: i64 = 1; a + 2 }") == blood_repl.classify.InputKind.Expression
+    assert blood_repl.classify.classify_input("v.push(42)") == blood_repl.classify.InputKind.Expression
+}
+
+test "item keys, let rewriting, and custom error collection" {
+    assert blood_repl.classify.extract_item_key("fn add(a: i64) -> i64 { a }") == .Some("fn:add")
+    assert blood_repl.classify.extract_item_key("pub fn Point.dist(p: Point) -> i64 { p.x }") == .Some("fn:Point.dist")
+    assert blood_repl.classify.extract_item_key("@derive(Show)\nstruct Point { x: i64 }") == .Some("type:Point")
+    assert blood_repl.classify.extract_item_key("const PI: f64 = 3.14") == .Some("const:PI")
+
+    assert blood_repl.classify.rewrite_untyped_let("let x = 42", "i64") == .Some("let x: i64 = 42")
+    assert blood_repl.classify.rewrite_untyped_let("let x: u64 = 42", "i64") == .None
+    assert blood_repl.classify.rewrite_untyped_let("let (a, b) = pair", "i64") == .None
+
+    let errs = blood_repl.classify.collect_custom_errors([
+        "fn f() fails { Boom, CustomErr }",
+        "fn g<E>() fails { E, Boom }",
+    ])
+    assert errs.len() == 2
+    assert errs[0] == "Boom"
+    assert errs[1] == "CustomErr"
+}
+
+test "split blood file for :load" {
+    let src = "namespace demo\n\nconst K: i64 = 7\n\n@derive(Show)\nstruct Boxed {\n    v: i64,\n}\n\nfn double(n: i64) -> i64 {\n    n * 2\n}\n\npub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n    std.sys.Stdio.write_out(\"hi\")?\n}\n"
+    let chunks = blood_repl.classify.split_blood_file(src)
+    assert chunks.len() == 4
+    assert chunks[0].starts_with("const K")
+    assert chunks[1].starts_with("@derive(Show)")
+    assert chunks[2].starts_with("fn double")
+    assert chunks[3].starts_with("pub fn main")
+}
+
+test "session item redefinition and undo" {
+    let s = blood_repl.session.Session.new(blood_repl.session.SessionConfig {})
+    assert !s.push_item("fn f() -> i64 { 1 }")
+    assert s.items.len() == 1
+    assert s.push_item("fn f() -> i64 { 2 }")
+    assert s.items.len() == 1
+    assert s.items[0].code == "fn f() -> i64 { 2 }"
+
+    let _ = s.undo()
+    assert s.items.len() == 1
+    assert s.items[0].code == "fn f() -> i64 { 1 }"
+
+    s.push_stmt("let x: i64 = 5")
+    assert s.stmts.len() == 1
+    let _ = s.undo()
+    assert s.stmts.is_empty()
+}
+
+test "runner sentinel and diagnostic parsing" {
+    let out = "old output\n__BLOOD_REPL_OUT_START__\nhello\n__BLOOD_REPL_VAL_START__42__BLOOD_REPL_VAL_END__\n"
+    let post = blood_repl.runner.after_sentinel(out, blood_repl.session.OUT_SENTINEL)
+    let (user_out, val) = blood_repl.runner.split_stdout_and_value(post)
+    assert user_out == "hello\n"
+    assert val == .Some("42")
+
+    let diag = "[check] rejected trait_impl: no impl of `std.Show` for `repl_session.Secret` (repl_session.main)"
+    assert blood_repl.runner.extract_no_show_type(diag) == .Some("Secret")
+
+    let tdiag = "[check] rejected type_mismatch: expected `repl_session.__ReplTypeProbe`, found `Vec<i64>` (repl_session.main)"
+    assert blood_repl.runner.extract_probed_type(tdiag) == .Some("Vec<i64>")
+}
+
+test "integration: end-to-end REPL session evaluation" {
+    provide { std.sys.Host } {
+        let ws = blood_repl.runner.Workspace.create()?
+        defer ws.cleanup()
+
+        let sess = blood_repl.session.Session.new(blood_repl.session.SessionConfig {})
+
+        // 1. Untyped integer & float expressions
+        let r1 = blood_repl.runner.eval_expression(ws, mut sess, "1 + 2 * 3")
+        assert r1.ok
+        assert r1.value == .Some("7")
+
+        let r2 = blood_repl.runner.eval_expression(ws, mut sess, "1.5 + 2.25")
+        assert r2.ok
+        assert r2.value == .Some("3.75")
+
+        // 2. Stateful let bindings and mutations
+        let r3 = blood_repl.runner.eval_statement(ws, mut sess, "let x = 10")
+        assert r3.ok
+        let r4 = blood_repl.runner.eval_statement(ws, mut sess, "x += 5")
+        assert r4.ok
+        let r5 = blood_repl.runner.eval_expression(ws, mut sess, "x * 2")
+        assert r5.ok
+        assert r5.value == .Some("30")
+
+        // 3. Collection mutations persist across turns
+        let r6 = blood_repl.runner.eval_statement(ws, mut sess, "let v: Vec<i64> = []")
+        assert r6.ok
+        let r7 = blood_repl.runner.eval_expression(ws, mut sess, "v.push(10)")
+        assert r7.ok
+        let r8 = blood_repl.runner.eval_expression(ws, mut sess, "v.push(20)")
+        assert r8.ok
+        let r9 = blood_repl.runner.eval_expression(ws, mut sess, "v.pop()?")
+        assert r9.ok
+        assert r9.value == .Some("20")
+        let r10 = blood_repl.runner.eval_expression(ws, mut sess, "v")
+        assert r10.ok
+        assert r10.value == .Some("[10]")
+
+        // 4. Function definition, call, and redefinition
+        let r11 = blood_repl.runner.eval_item(ws, mut sess, "fn mult(n: i64) -> i64 { n * 2 }")
+        assert r11.ok
+        let r12 = blood_repl.runner.eval_expression(ws, mut sess, "mult(21)")
+        assert r12.ok
+        assert r12.value == .Some("42")
+
+        let r13 = blood_repl.runner.eval_item(ws, mut sess, "fn mult(n: i64) -> i64 { n * 3 }")
+        assert r13.ok
+        let r14 = blood_repl.runner.eval_expression(ws, mut sess, "mult(21)")
+        assert r14.ok
+        assert r14.value == .Some("63")
+
+        // 5. Non-Show struct evaluates cleanly without failing
+        let r15 = blood_repl.runner.eval_item(ws, mut sess, "struct Opaque { n: i64 }")
+        assert r15.ok
+        let r16 = blood_repl.runner.eval_expression(ws, mut sess, "Opaque { n: 9 }")
+        assert r16.ok
+        assert r16.non_show_type == .Some("Opaque")
+
+        // 6. Stdout isolation: println from one turn does not leak into the next
+        let r17 = blood_repl.runner.eval_expression(ws, mut sess, "println(\"hello-once\")")
+        assert r17.ok
+        assert r17.stdout.trim() == "hello-once"
+        let r18 = blood_repl.runner.eval_expression(ws, mut sess, "99i64")
+        assert r18.ok
+        assert r18.stdout.is_empty()
+        assert r18.value == .Some("99")
+
+        // 7. Custom error propagation and rollback on failure
+        let r19 = blood_repl.runner.eval_item(ws, mut sess, "struct Boom {}")
+        assert r19.ok
+        let r20 = blood_repl.runner.eval_item(ws, mut sess, "fn check_pos(n: i64) -> i64 fails { Boom } { if n < 0 { fail Boom {} }; n }")
+        assert r20.ok
+        let r21 = blood_repl.runner.eval_expression(ws, mut sess, "check_pos(7)?")
+        assert r21.ok
+        assert r21.value == .Some("7")
+        let r22 = blood_repl.runner.eval_expression(ws, mut sess, "check_pos(-1)?")
+        assert !r22.ok
+        // Session still intact after error
+        let r23 = blood_repl.runner.eval_expression(ws, mut sess, "x")
+        assert r23.ok
+        assert r23.value == .Some("15")
+
+        // 8. :type probe
+        let ty = blood_repl.runner.probe_type(ws, sess, "v")
+        assert ty == .Ok("std.Vec<i64>")
+
+        let ty_str = blood_repl.runner.probe_type(ws, sess, "\"hello\"")
+        assert ty_str == .Ok("str")
+
+        // 9. :doc lookup on stdlib and user-defined symbol
+        let doc_std = blood_repl.runner.lookup_doc(ws, sess, "std.num.parse_i64")
+        assert doc_std.is_ok()
+        let doc_user = blood_repl.runner.lookup_doc(ws, sess, "mult")
+        assert doc_user.is_ok()
+
+        // 10. Strict mode rejects untyped literal `1 + 2`
+        sess.strict = true
+        let r_strict = blood_repl.runner.eval_expression(ws, mut sess, "1 + 2")
+        assert !r_strict.ok
+        let r_strict_ok = blood_repl.runner.eval_expression(ws, mut sess, "1i64 + 2")
+        assert r_strict_ok.ok
+        assert r_strict_ok.value == .Some("3")
+    }
+}

@@ -1,0 +1,516 @@
+namespace blood_repl.main
+
+struct CliConfig {
+    eval_code: Option<str>,
+    load_files: Vec<str>,
+    strict: bool,
+    show_time: bool,
+    no_color: bool,
+    show_help: bool,
+    show_version: bool,
+}
+
+priv fn parse_cli(args: Vec<str>) -> Result<CliConfig, str> {
+    let cfg = CliConfig {
+        eval_code: .None,
+        load_files: [],
+        strict: false,
+        show_time: false,
+        no_color: false,
+        show_help: false,
+        show_version: false,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            cfg.show_help = true
+        } else if a == "-V" || a == "--version" {
+            cfg.show_version = true
+        } else if a == "--strict" {
+            cfg.strict = true
+        } else if a == "--time" {
+            cfg.show_time = true
+        } else if a == "--no-color" {
+            cfg.no_color = true
+        } else if a == "-e" || a == "--eval" {
+            if i + 1 >= args.len() {
+                return .Err("Missing argument for `${a}`.")
+            }
+            i += 1
+            cfg.eval_code = .Some(args[i].clone())
+        } else if a == "-l" || a == "--load" {
+            if i + 1 >= args.len() {
+                return .Err("Missing file path for `${a}`.")
+            }
+            i += 1
+            cfg.load_files.push(args[i].clone())
+        } else if a.starts_with("-") {
+            return .Err("Unknown flag: `${a}`. Run `blood-repl --help` for usage.")
+        } else {
+            // Treat bare positional `.blood` file argument as preload
+            cfg.load_files.push(a.clone())
+        }
+        i += 1
+    }
+    .Ok(cfg)
+}
+
+priv fn print_outcome(t: blood_repl.ui.Theme, out: blood_repl.runner.EvalOutcome, show_time: bool) needs { std.sys.Stdio } {
+    if !out.stdout.is_empty() {
+        blood_repl.ui.write_str(out.stdout)
+        if !out.stdout.ends_with("\n") {
+            blood_repl.ui.write_str("\n")
+        }
+    }
+    if out.ok {
+        if !out.stderr.is_empty() {
+            blood_repl.ui.writeln("${t.dim()}${out.stderr}${t.reset()}")
+        }
+        if out.value is .Some(v) {
+            blood_repl.ui.writeln("${t.green()}${t.bold()}=>${t.reset()} ${v}")
+        } else if out.non_show_type is .Some(ty) {
+            blood_repl.ui.writeln("${t.green()}${t.bold()}=>${t.reset()} ${t.dim()}<${ty}> (does not implement std.Show)${t.reset()}")
+        } else if out.info is .Some(msg) {
+            blood_repl.ui.writeln("${t.cyan()}${msg}${t.reset()}")
+        }
+        if show_time {
+            blood_repl.ui.writeln("${t.dim()}(${out.elapsed_ms}ms)${t.reset()}")
+        }
+    } else {
+        if !out.stderr.is_empty() {
+            blood_repl.ui.writeln("${t.red()}${out.stderr}${t.reset()}")
+        } else {
+            blood_repl.ui.writeln("${t.red()}Evaluation failed.${t.reset()}")
+        }
+        if show_time {
+            blood_repl.ui.writeln("${t.dim()}(${out.elapsed_ms}ms)${t.reset()}")
+        }
+    }
+}
+
+priv fn split_command(line: str) -> (str, str) {
+    let trimmed = line.trim()
+    let i: u64 = 0
+    while i < trimmed.len() && !blood_repl.classify.is_space(trimmed.byte(i)) {
+        i += 1
+    }
+    let cmd = "${trimmed[0..i]}"
+    let arg = if i < trimmed.len() { "${trimmed[i..trimmed.len()]}".trim() } else { "" }
+    (cmd, arg)
+}
+
+priv fn load_blood_file(
+    ws: blood_repl.runner.Workspace,
+    mut sess: blood_repl.session.Session,
+    path: str,
+    t: blood_repl.ui.Theme,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let src = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            blood_repl.ui.writeln("${t.red()}Could not read file: ${path}${t.reset()}")
+            return false
+        }
+        std.Malformed { .. } => {
+            blood_repl.ui.writeln("${t.red()}Invalid UTF-8 in file: ${path}${t.reset()}")
+            return false
+        }
+    }
+
+    let chunks = blood_repl.classify.split_blood_file(src)
+    let loaded_items: u64 = 0
+    let loaded_stmts: u64 = 0
+    let i: u64 = 0
+    while i < chunks.len() {
+        let chunk = chunks[i]
+        let kind = blood_repl.classify.classify_input(chunk)
+        match kind {
+            blood_repl.classify.InputKind.Item => {
+                // Skip `fn main` from loaded files so it doesn't collide with session's `main()`
+                let key = blood_repl.classify.extract_item_key(chunk)
+                let is_main = match key {
+                    .Some(k) => k == "fn:main",
+                    .None => false,
+                }
+                if is_main {
+                    i += 1
+                    continue
+                }
+                let res = blood_repl.runner.eval_item(ws, mut sess, chunk)
+                if !res.ok {
+                    blood_repl.ui.writeln("${t.red()}Error loading ${path}:${t.reset()}")
+                    print_outcome(t, res, false)
+                    return false
+                }
+                loaded_items += 1
+            }
+            blood_repl.classify.InputKind.Statement => {
+                let res = blood_repl.runner.eval_statement(ws, mut sess, chunk)
+                if !res.ok {
+                    blood_repl.ui.writeln("${t.red()}Error loading ${path}:${t.reset()}")
+                    print_outcome(t, res, false)
+                    return false
+                }
+                loaded_stmts += 1
+            }
+            blood_repl.classify.InputKind.Expression => {
+                let res = blood_repl.runner.eval_expression(ws, mut sess, chunk)
+                if !res.ok {
+                    blood_repl.ui.writeln("${t.red()}Error loading ${path}:${t.reset()}")
+                    print_outcome(t, res, false)
+                    return false
+                }
+            }
+            _ => ()
+        }
+        i += 1
+    }
+    blood_repl.ui.writeln("${t.cyan()}Loaded ${path} (${loaded_items} item(s), ${loaded_stmts} statement(s))${t.reset()}")
+    true
+}
+
+/// Handle a `:command`. Returns `true` if the REPL should exit.
+priv fn handle_command(
+    line: str,
+    ws: blood_repl.runner.Workspace,
+    mut sess: blood_repl.session.Session,
+    hist: blood_repl.editor.History,
+    t: blood_repl.ui.Theme,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let (cmd, arg) = split_command(line)
+
+    if cmd == ":quit" || cmd == ":q" || cmd == ":exit" {
+        return true
+    }
+
+    if cmd == ":help" || cmd == ":h" || cmd == ":?" {
+        blood_repl.ui.print_help(t)
+        return false
+    }
+
+    if cmd == ":clear" || cmd == ":reset" {
+        sess.clear()
+        blood_repl.ui.writeln("${t.cyan()}Session cleared.${t.reset()}")
+        return false
+    }
+
+    if cmd == ":undo" {
+        match sess.undo() {
+            .Some(msg) => blood_repl.ui.writeln("${t.cyan()}Undo: ${msg}${t.reset()}"),
+            .None => blood_repl.ui.writeln("${t.dim()}Nothing to undo.${t.reset()}"),
+        }
+        return false
+    }
+
+    if cmd == ":time" {
+        sess.show_time = !sess.show_time
+        let state = if sess.show_time { "on" } else { "off" }
+        blood_repl.ui.writeln("${t.cyan()}Timing display: ${state}${t.reset()}")
+        return false
+    }
+
+    if cmd == ":strict" {
+        sess.strict = !sess.strict
+        let state = if sess.strict { "on (exact Blood typing)" } else { "off (default untyped literals to i64/f64)" }
+        blood_repl.ui.writeln("${t.cyan()}Strict mode: ${state}${t.reset()}")
+        return false
+    }
+
+    if cmd == ":vars" || cmd == ":env" {
+        if sess.items.is_empty() && sess.stmts.is_empty() {
+            blood_repl.ui.writeln("${t.dim()}(session is empty)${t.reset()}")
+            return false
+        }
+        if !sess.items.is_empty() {
+            blood_repl.ui.writeln("${t.bold()}Definitions (${sess.items.len()}):${t.reset()}")
+            let i: u64 = 0
+            while i < sess.items.len() {
+                let first_line = {
+                    let ls = sess.items[i].code.lines()
+                    if ls.is_empty() { "" } else { ls[0].trim() }
+                }
+                blood_repl.ui.writeln("  ${t.cyan()}${first_line}${t.reset()}")
+                i += 1
+            }
+        }
+        if !sess.stmts.is_empty() {
+            blood_repl.ui.writeln("${t.bold()}Statements (${sess.stmts.len()}):${t.reset()}")
+            let j: u64 = 0
+            while j < sess.stmts.len() {
+                let first_line = {
+                    let ls = sess.stmts[j].code.lines()
+                    if ls.is_empty() { "" } else { ls[0].trim() }
+                }
+                blood_repl.ui.writeln("  ${first_line}")
+                j += 1
+            }
+        }
+        return false
+    }
+
+    if cmd == ":code" || cmd == ":show" {
+        blood_repl.ui.write_str(sess.render_export())
+        return false
+    }
+
+    if cmd == ":save" {
+        if arg.is_empty() {
+            blood_repl.ui.writeln("${t.red()}Usage: :save <path.blood>${t.reset()}")
+            return false
+        }
+        let code = sess.render_export()
+        let saved = try {
+            std.sys.Fs.write(arg, std.bytes.of_str(code))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if saved {
+            blood_repl.ui.writeln("${t.cyan()}Saved session to ${arg}${t.reset()}")
+        } else {
+            blood_repl.ui.writeln("${t.red()}Failed to write ${arg}${t.reset()}")
+        }
+        return false
+    }
+
+    if cmd == ":load" {
+        if arg.is_empty() {
+            blood_repl.ui.writeln("${t.red()}Usage: :load <path.blood>${t.reset()}")
+            return false
+        }
+        let _ = load_blood_file(ws, mut sess, arg, t)
+        return false
+    }
+
+    if cmd == ":type" || cmd == ":t" {
+        if arg.is_empty() {
+            blood_repl.ui.writeln("${t.red()}Usage: :type <expr>${t.reset()}")
+            return false
+        }
+        match blood_repl.runner.probe_type(ws, sess, arg) {
+            .Ok(ty) => blood_repl.ui.writeln("${t.bold()}${arg}${t.reset()} ${t.dim()}:${t.reset()} ${t.cyan()}${ty}${t.reset()}"),
+            .Err(msg) => blood_repl.ui.writeln("${t.red()}${msg}${t.reset()}"),
+        }
+        return false
+    }
+
+    if cmd == ":doc" || cmd == ":d" {
+        if arg.is_empty() {
+            blood_repl.ui.writeln("${t.red()}Usage: :doc <symbol>${t.reset()}")
+            return false
+        }
+        match blood_repl.runner.lookup_doc(ws, sess, arg) {
+            .Ok(doc) => blood_repl.ui.writeln(doc),
+            .Err(msg) => blood_repl.ui.writeln("${t.red()}${msg}${t.reset()}"),
+        }
+        return false
+    }
+
+    if cmd == ":guide" {
+        match blood_repl.runner.run_guide(ws, arg) {
+            .Ok(text) => blood_repl.ui.writeln(text),
+            .Err(msg) => blood_repl.ui.writeln("${t.red()}${msg}${t.reset()}"),
+        }
+        return false
+    }
+
+    if cmd == ":history" {
+        if hist.entries.is_empty() {
+            blood_repl.ui.writeln("${t.dim()}(history is empty)${t.reset()}")
+            return false
+        }
+        let start: u64 = if hist.entries.len() > 50 { hist.entries.len() - 50 } else { 0u64 }
+        let i = start
+        while i < hist.entries.len() {
+            let num = i + 1
+            let preview = hist.entries[i].replace("\n", " ")
+            blood_repl.ui.writeln("${t.dim()}${num}${t.reset()}  ${preview}")
+            i += 1
+        }
+        return false
+    }
+
+    blood_repl.ui.writeln("${t.red()}Unknown command: ${cmd}${t.reset()} ${t.dim()}(type :help for a list of commands)${t.reset()}")
+    false
+}
+
+/// Evaluate one complete input chunk (command, item, statement, or expression).
+/// Returns `(should_exit, ok)`.
+pub fn eval_chunk(
+    raw_input: str,
+    ws: blood_repl.runner.Workspace,
+    mut sess: blood_repl.session.Session,
+    hist: blood_repl.editor.History,
+    t: blood_repl.ui.Theme,
+) -> (bool, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let input = blood_repl.classify.normalize_continuations(raw_input)
+    let kind = blood_repl.classify.classify_input(input)
+    match kind {
+        blood_repl.classify.InputKind.Empty => (false, true),
+        blood_repl.classify.InputKind.Command => {
+            let quit = handle_command(input, ws, mut sess, hist, t)
+            (quit, true)
+        }
+        blood_repl.classify.InputKind.Item => {
+            let res = blood_repl.runner.eval_item(ws, mut sess, input)
+            let ok = res.ok
+            print_outcome(t, res, sess.show_time)
+            (false, ok)
+        }
+        blood_repl.classify.InputKind.Statement => {
+            let res = blood_repl.runner.eval_statement(ws, mut sess, input)
+            let ok = res.ok
+            print_outcome(t, res, sess.show_time)
+            (false, ok)
+        }
+        blood_repl.classify.InputKind.Expression => {
+            let res = blood_repl.runner.eval_expression(ws, mut sess, input)
+            let ok = res.ok
+            print_outcome(t, res, sess.show_time)
+            (false, ok)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cfg = match parse_cli(args) {
+            .Ok(c) => c,
+            .Err(msg) => {
+                blood_repl.ui.write_err("error: ${msg}\n")
+                return 2u8
+            }
+        }
+
+        let color = blood_repl.ui.detect_color(cfg.no_color)
+        let theme = blood_repl.ui.Theme.new(color)
+
+        if cfg.show_help {
+            blood_repl.ui.print_cli_usage(theme)
+            return 0u8
+        }
+
+        let blood_bin = blood_repl.runner.find_blood_bin()
+        let bver = blood_repl.runner.blood_version(blood_bin)
+        if cfg.show_version {
+            if bver.is_empty() {
+                blood_repl.ui.writeln("blood-repl ${blood_repl.ui.VERSION}")
+            } else {
+                blood_repl.ui.writeln("blood-repl ${blood_repl.ui.VERSION} (${bver})")
+            }
+            return 0u8
+        }
+
+        let ws = try {
+            blood_repl.runner.Workspace.create()?
+        } catch {
+            std.sys.IoError { .. } => {
+                blood_repl.ui.write_err("error: failed to create temporary REPL workspace\n")
+                return 1u8
+            }
+        }
+        defer ws.cleanup()
+
+        let sess = blood_repl.session.Session.new(blood_repl.session.SessionConfig {
+            strict: cfg.strict,
+            show_time: cfg.show_time,
+        })
+
+        // Preload any `--load` files
+        let li: u64 = 0
+        while li < cfg.load_files.len() {
+            if !load_blood_file(ws, mut sess, cfg.load_files[li], theme) {
+                return 1u8
+            }
+            li += 1
+        }
+
+        let hist = blood_repl.editor.History.new(blood_repl.editor.default_history_path())
+
+        // Non-interactive `--eval` mode
+        if cfg.eval_code is .Some(code) {
+            let (_, ok) = eval_chunk(code, ws, mut sess, hist, theme)
+            return if ok { 0u8 } else { 1u8 }
+        }
+
+        let is_tty = std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(1i32)
+        if is_tty {
+            hist.load()
+            blood_repl.ui.print_banner(theme, bver)
+        }
+        defer {
+            if is_tty {
+                hist.save()
+            }
+        }
+
+        let plain_reader = std.io.StdinLineReader.new(std.io.Options.default())
+        let pending = ""
+
+        while true {
+            let prompt = if pending.is_empty() {
+                blood_repl.ui.prompt_primary(theme)
+            } else {
+                blood_repl.ui.prompt_cont(theme)
+            }
+
+            let ev = if is_tty {
+                let syms = sess.defined_symbols()
+                match blood_repl.editor.read_line_raw(prompt, hist, syms) {
+                    .Some(e) => e,
+                    .None => {
+                        // Fallback if raw stty unavailable
+                        blood_repl.ui.write_str(prompt)
+                        blood_repl.editor.read_line_plain(mut plain_reader)
+                    }
+                }
+            } else {
+                blood_repl.editor.read_line_plain(mut plain_reader)
+            }
+
+            match ev {
+                blood_repl.editor.ReadEvent.Eof => {
+                    if !pending.trim().is_empty() {
+                        let _ = eval_chunk(pending, ws, mut sess, hist, theme)
+                    }
+                    break
+                }
+                blood_repl.editor.ReadEvent.Interrupted => {
+                    if !pending.is_empty() {
+                        pending = ""
+                    }
+                    continue
+                }
+                blood_repl.editor.ReadEvent.Line { text } => {
+                    if pending.is_empty() {
+                        pending = text
+                    } else {
+                        pending = "${pending}\n${text}"
+                    }
+
+                    if blood_repl.classify.needs_more_input(pending) {
+                        continue
+                    }
+
+                    let to_eval = pending
+                    pending = ""
+
+                    if to_eval.trim().is_empty() {
+                        continue
+                    }
+
+                    hist.push(to_eval)
+                    let (should_quit, _) = eval_chunk(to_eval, ws, mut sess, hist, theme)
+                    if should_quit {
+                        break
+                    }
+                }
+            }
+        }
+
+        0u8
+    }
+}

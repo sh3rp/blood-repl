@@ -1,0 +1,129 @@
+namespace blood_repl.ui
+
+pub const VERSION: str = "0.1.0"
+
+@derive(Copy, Eq)
+pub struct Theme {
+    color: bool,
+}
+
+pub fn Theme.new(color: bool) -> Theme {
+    Theme { color }
+}
+
+pub fn Theme.c(t: Theme, code: str) -> str {
+    if t.color { code.clone() } else { "" }
+}
+
+pub fn Theme.reset(t: Theme) -> str { t.c("\x1b[0m") }
+pub fn Theme.bold(t: Theme) -> str { t.c("\x1b[1m") }
+pub fn Theme.dim(t: Theme) -> str { t.c("\x1b[2m") }
+pub fn Theme.red(t: Theme) -> str { t.c("\x1b[31m") }
+pub fn Theme.green(t: Theme) -> str { t.c("\x1b[32m") }
+pub fn Theme.yellow(t: Theme) -> str { t.c("\x1b[33m") }
+pub fn Theme.blue(t: Theme) -> str { t.c("\x1b[34m") }
+pub fn Theme.magenta(t: Theme) -> str { t.c("\x1b[35m") }
+pub fn Theme.cyan(t: Theme) -> str { t.c("\x1b[36m") }
+
+pub fn write_str(s: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+pub fn writeln(s: str) needs { std.sys.Stdio } {
+    write_str("${s}\n")
+}
+
+pub fn write_err(s: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(s).view_of())?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+pub fn detect_color(no_color_flag: bool) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    if no_color_flag { return false }
+    if std.sys.Env.var("NO_COLOR") is .Some(v) {
+        if !v.is_empty() { return false }
+    }
+    if std.sys.Env.var("TERM") is .Some(term) {
+        if term == "dumb" { return false }
+    }
+    std.sys.Stdio.is_tty(1i32)
+}
+
+pub fn prompt_primary(t: Theme) -> str {
+    "${t.red()}${t.bold()}blood>${t.reset()} "
+}
+
+pub fn prompt_cont(t: Theme) -> str {
+    "${t.dim()}   ..>${t.reset()} "
+}
+
+pub fn print_banner(t: Theme, blood_version: str) needs { std.sys.Stdio } {
+    let ver_line = if blood_version.is_empty() {
+        "Blood REPL v${VERSION}"
+    } else {
+        "Blood REPL v${VERSION} (${blood_version})"
+    }
+    writeln("${t.red()}${t.bold()}${ver_line}${t.reset()}")
+    writeln("${t.dim()}Type Blood expressions, statements, or definitions. Type :help for commands, :quit or Ctrl-D to exit.${t.reset()}")
+}
+
+pub fn print_help(t: Theme) needs { std.sys.Stdio } {
+    let b = t.bold()
+    let c = t.cyan()
+    let d = t.dim()
+    let r = t.reset()
+    writeln("${b}REPL Commands:${r}")
+    writeln("  ${c}:help${r}, ${c}:h${r}, ${c}:?${r}           Show this help message")
+    writeln("  ${c}:type <expr>${r}, ${c}:t${r}        Inspect the compiler-inferred type of an expression")
+    writeln("  ${c}:doc <sym>${r}, ${c}:d${r}          Show signature & docs for a stdlib or session symbol")
+    writeln("  ${c}:guide [topic]${r}          Show Blood language/stdlib guide (try :guide list)")
+    writeln("  ${c}:vars${r}, ${c}:env${r}             List active definitions and statements in session")
+    writeln("  ${c}:code${r}, ${c}:show${r}            Show the generated Blood source for this session")
+    writeln("  ${c}:undo${r}                   Undo the last committed definition or statement")
+    writeln("  ${c}:clear${r}, ${c}:reset${r}          Clear all session definitions and bindings")
+    writeln("  ${c}:load <path>${r}            Load definitions & statements from a .blood file")
+    writeln("  ${c}:save <path>${r}            Save the current session as a runnable .blood file")
+    writeln("  ${c}:time${r}                   Toggle per-evaluation timing display")
+    writeln("  ${c}:strict${r}                 Toggle strict mode (disable i64/f64 literal defaults)")
+    writeln("  ${c}:history${r}                Show command history")
+    writeln("  ${c}:quit${r}, ${c}:q${r}, ${c}:exit${r}        Exit the REPL")
+    writeln("")
+    writeln("${b}Built-in Session Helpers:${r}")
+    writeln("  ${c}println(s: str)${r}         Write a line to stdout")
+    writeln("  ${c}print(s: str)${r}           Write text to stdout without newline")
+    writeln("  ${c}show(x)${r}                 Print any std.Show value to stdout")
+    writeln("")
+    writeln("${b}Editing Shortcuts (interactive TTY):${r}")
+    writeln("  ${d}Left/Right, Home/End, Ctrl-A/E   Move cursor${r}")
+    writeln("  ${d}Up/Down                          Navigate history${r}")
+    writeln("  ${d}Ctrl-K / Ctrl-U / Ctrl-W         Kill to end / start / prev word${r}")
+    writeln("  ${d}Tab                              Complete :commands and session symbols${r}")
+    writeln("  ${d}Ctrl-L                           Clear screen${r}")
+    writeln("  ${d}Ctrl-C                           Cancel current input${r}")
+    writeln("  ${d}Ctrl-D                           Exit on empty line${r}")
+}
+
+pub fn print_cli_usage(t: Theme) needs { std.sys.Stdio } {
+    let b = t.bold()
+    let r = t.reset()
+    writeln("${b}blood-repl${r} v${VERSION} — Interactive REPL for the Blood programming language")
+    writeln("")
+    writeln("${b}USAGE:${r}")
+    writeln("  blood-repl [OPTIONS]")
+    writeln("")
+    writeln("${b}OPTIONS:${r}")
+    writeln("  -e, --eval <CODE>       Evaluate Blood code once and exit")
+    writeln("  -l, --load <FILE>       Preload a .blood file into the session")
+    writeln("  --strict                Disable automatic i64/f64 defaulting on untyped literals")
+    writeln("  --time                  Show compile + run timings after each evaluation")
+    writeln("  --no-color              Disable ANSI colors")
+    writeln("  -V, --version           Print version information")
+    writeln("  -h, --help              Print this help message")
+}

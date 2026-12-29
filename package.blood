@@ -1,0 +1,6 @@
+Package {
+    name: "blood_repl",
+    version: "0.1.0",
+    entry: "blood_repl.main.main",
+    src: "src",
+}

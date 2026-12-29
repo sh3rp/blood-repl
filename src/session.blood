@@ -1,0 +1,376 @@
+namespace blood_repl.session
+
+pub const OUT_SENTINEL: str = "__BLOOD_REPL_OUT_START__"
+pub const ERR_SENTINEL: str = "__BLOOD_REPL_ERR_START__"
+pub const VAL_START: str    = "__BLOOD_REPL_VAL_START__"
+pub const VAL_END: str      = "__BLOOD_REPL_VAL_END__"
+
+pub struct ItemEntry {
+    key: Option<str>,
+    name: Option<str>,
+    code: str,
+}
+
+pub struct StmtEntry {
+    name: Option<str>,
+    code: str,
+}
+
+pub enum UndoEntry {
+    AddedItem,
+    ReplacedItem { index: u64, prev_key: Option<str>, prev_name: Option<str>, prev_code: str },
+    AddedStmt,
+}
+
+pub enum EvalMode {
+    CheckOnly,
+    RunStmt { code: str },
+    EvalShow { code: str },
+    EvalTypedShow { code: str, ty: str },
+    EvalNoShow { code: str },
+    TypeProbe { code: str },
+}
+
+pub struct Session {
+    items: Vec<ItemEntry>,
+    stmts: Vec<StmtEntry>,
+    undo_stack: Vec<UndoEntry>,
+    strict: bool,
+    show_time: bool,
+    turn: u64,
+}
+
+@derive(Copy, Eq)
+pub struct SessionConfig {
+    strict: bool = false,
+    show_time: bool = false,
+}
+
+pub fn Session.new(cfg: SessionConfig) -> Session {
+    Session {
+        items: [],
+        stmts: [],
+        undo_stack: [],
+        strict: cfg.strict,
+        show_time: cfg.show_time,
+        turn: 0u64,
+    }
+}
+
+pub fn Session.clear(mut s: Session) {
+    s.items.clear()
+    s.stmts.clear()
+    s.undo_stack.clear()
+    s.turn = 0u64
+}
+
+pub fn Session.has_item_key(s: Session, key: str) -> bool {
+    let i: u64 = 0
+    while i < s.items.len() {
+        if s.items[i].key is .Some(k) {
+            if k == key { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Add or replace a top-level item. Returns `true` if it replaced an existing item.
+pub fn Session.push_item(mut s: Session, code: str) -> bool {
+    let key = blood_repl.classify.extract_item_key(code)
+    let name = blood_repl.classify.extract_item_name(code)
+    if key is .Some(k) {
+        let i: u64 = 0
+        while i < s.items.len() {
+            let matches = match s.items[i].key {
+                .Some(existing_k) => existing_k == k,
+                .None => false,
+            }
+            if matches {
+                let prev = try {
+                    std.Vec.replace(
+                        mut s.items,
+                        i,
+                        ItemEntry { key: .Some(k), name: move name, code: code.clone() },
+                    )?
+                } catch {
+                    NotFound => return false
+                }
+                s.undo_stack.push(UndoEntry.ReplacedItem {
+                    index: i,
+                    prev_key: move prev.key,
+                    prev_name: move prev.name,
+                    prev_code: move prev.code,
+                })
+                return true
+            }
+            i += 1
+        }
+        s.items.push(ItemEntry { key: .Some(k), name: move name, code: code.clone() })
+        s.undo_stack.push(UndoEntry.AddedItem)
+        return false
+    }
+    s.items.push(ItemEntry { key: .None, name: move name, code: code.clone() })
+    s.undo_stack.push(UndoEntry.AddedItem)
+    false
+}
+
+pub fn Session.push_stmt(mut s: Session, code: str) {
+    let name = blood_repl.classify.extract_let_name(code)
+    s.stmts.push(StmtEntry { name: move name, code: code.clone() })
+    s.undo_stack.push(UndoEntry.AddedStmt)
+}
+
+/// Undo the last committed item or statement. Returns a short description or `.None` if empty.
+pub fn Session.undo(mut s: Session) -> Option<str> {
+    let entry = try { s.undo_stack.pop()? } catch { NotFound => return .None }
+    match move entry {
+        UndoEntry.AddedItem => {
+            let removed = try { s.items.pop()? } catch { NotFound => return .None }
+            let lbl = match removed.name {
+                .Some(nm) => "removed item `${nm}`",
+                .None => "removed last item",
+            }
+            .Some(lbl)
+        }
+        UndoEntry.ReplacedItem { index, prev_key, prev_name, prev_code } => {
+            if index < s.items.len() {
+                let _ = try {
+                    let _ = std.Vec.replace(
+                        mut s.items,
+                        index,
+                        ItemEntry { key: move prev_key, name: move prev_name, code: move prev_code },
+                    )?
+                } catch {
+                    NotFound => ()
+                }
+            }
+            .Some("restored previous definition")
+        }
+        UndoEntry.AddedStmt => {
+            let removed = try { s.stmts.pop()? } catch { NotFound => return .None }
+            let lbl = match removed.name {
+                .Some(nm) => "removed binding `${nm}`",
+                .None => "removed last statement",
+            }
+            .Some(lbl)
+        }
+    }
+}
+
+/// Collect all user-defined symbol names (items + `let` bindings) for Tab completion.
+pub fn Session.defined_symbols(s: Session) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let builtins: Vec<str> = ["println", "print", "show"]
+    let bi: u64 = 0
+    while bi < builtins.len() {
+        let nm = builtins[bi]
+        let _ = seen.insert(nm.clone())
+        out.push(nm.clone())
+        bi += 1
+    }
+    let i: u64 = 0
+    while i < s.items.len() {
+        if s.items[i].name is .Some(nm) {
+            if !seen.contains(nm) {
+                let _ = seen.insert(nm.clone())
+                out.push(nm.clone())
+            }
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < s.stmts.len() {
+        if s.stmts[j].name is .Some(nm) {
+            if !seen.contains(nm) {
+                let _ = seen.insert(nm.clone())
+                out.push(nm.clone())
+            }
+        }
+        j += 1
+    }
+    out
+}
+
+priv fn push_indented(mut buf: std.bytes.Bytes, code: str, indent: str) {
+    let lines = code.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        buf.push_str(indent)
+        buf.push_str(lines[i])
+        buf.push_byte('\n')
+        i += 1
+    }
+}
+
+priv fn build_fails_row(s: Session) -> str {
+    let base: Vec<str> = [
+        "std.sys.IoError",
+        "std.Malformed",
+        "std.Overflow",
+        "NotFound",
+        "std.json.Bad",
+        "std.os.Errno",
+        "std.sys.Nonzero",
+    ]
+    let seen: Set<str> = Set.new()
+    let all: Vec<str> = []
+    let i: u64 = 0
+    while i < base.len() {
+        let e = base[i]
+        let _ = seen.insert(e.clone())
+        all.push(e.clone())
+        i += 1
+    }
+    let item_codes: Vec<str> = []
+    let j: u64 = 0
+    while j < s.items.len() {
+        item_codes.push(s.items[j].code.clone())
+        j += 1
+    }
+    let custom = blood_repl.classify.collect_custom_errors(item_codes)
+    let k: u64 = 0
+    while k < custom.len() {
+        let e = custom[k]
+        if !seen.contains(e) {
+            let _ = seen.insert(e.clone())
+            all.push(e.clone())
+        }
+        k += 1
+    }
+    std.text.join(all, ", ")
+}
+
+priv fn push_prelude_helpers(mut buf: std.bytes.Bytes, s: Session) {
+    if !s.has_item_key("fn:println") {
+        buf.push_str("priv fn println(s: str) needs { std.sys.Stdio } {\n")
+        buf.push_str("    let _ = try { std.sys.Stdio.write_out(\"$${s}\\n\")? } catch { std.sys.IoError { .. } => () }\n")
+        buf.push_str("}\n\n")
+    }
+    if !s.has_item_key("fn:print") {
+        buf.push_str("priv fn print(s: str) needs { std.sys.Stdio } {\n")
+        buf.push_str("    let _ = try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }\n")
+        buf.push_str("}\n\n")
+    }
+    if !s.has_item_key("fn:show") {
+        buf.push_str("priv fn show<T: std.Show>(x: T) needs { std.sys.Stdio } {\n")
+        buf.push_str("    let _ = try { std.sys.Stdio.write_out(\"$${std.text.show(x)}\\n\")? } catch { std.sys.IoError { .. } => () }\n")
+        buf.push_str("}\n\n")
+    }
+}
+
+/// Render the executable/checkable `src/session.blood` program for a given evaluation mode.
+pub fn Session.render_program(s: Session, mode: EvalMode) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("namespace repl_session\n\n")
+
+    push_prelude_helpers(mut buf, s)
+
+    let is_type_probe = match mode {
+        EvalMode.TypeProbe { .. } => true,
+        _ => false,
+    }
+    if is_type_probe {
+        buf.push_str("priv struct __ReplTypeProbe {}\n\n")
+    }
+
+    // Top-level user items
+    let i: u64 = 0
+    while i < s.items.len() {
+        buf.push_str(s.items[i].code)
+        buf.push_str("\n\n")
+        i += 1
+    }
+
+    let fails_row = build_fails_row(s)
+    buf.push_str("pub fn main() fails { ${fails_row} } {\n")
+    buf.push_str("    provide { std.sys.Host } {\n")
+
+    // Replay prior committed statements
+    let j: u64 = 0
+    while j < s.stmts.len() {
+        push_indented(mut buf, s.stmts[j].code, "        ")
+        j += 1
+    }
+
+    // Emit sentinels before evaluating current turn so replayed output is cleanly suppressed
+    let emit_sentinels = match mode {
+        EvalMode.CheckOnly => false,
+        EvalMode.TypeProbe { .. } => false,
+        _ => true,
+    }
+    if emit_sentinels {
+        buf.push_str("        std.sys.Stdio.write_out(\"${OUT_SENTINEL}\\n\")?\n")
+        buf.push_str("        let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(\"${ERR_SENTINEL}\\n\").view_of())? } catch { std.sys.IoError { .. } => () }\n")
+    }
+
+    match mode {
+        EvalMode.CheckOnly => {
+            buf.push_str("        ()\n")
+        }
+        EvalMode.RunStmt { code } => {
+            push_indented(mut buf, code, "        ")
+        }
+        EvalMode.EvalShow { code } => {
+            buf.push_str("        let __repl_shown = std.text.show((\n")
+            push_indented(mut buf, code, "            ")
+            buf.push_str("        ))\n")
+            buf.push_str("        std.sys.Stdio.write_out(\"${VAL_START}$${__repl_shown}${VAL_END}\\n\")?\n")
+        }
+        EvalMode.EvalTypedShow { code, ty } => {
+            buf.push_str("        let __repl_typed: ${ty} = (\n")
+            push_indented(mut buf, code, "            ")
+            buf.push_str("        )\n")
+            buf.push_str("        let __repl_shown = std.text.show(__repl_typed)\n")
+            buf.push_str("        std.sys.Stdio.write_out(\"${VAL_START}$${__repl_shown}${VAL_END}\\n\")?\n")
+        }
+        EvalMode.EvalNoShow { code } => {
+            buf.push_str("        let _ = (\n")
+            push_indented(mut buf, code, "            ")
+            buf.push_str("        )\n")
+        }
+        EvalMode.TypeProbe { code } => {
+            buf.push_str("        let __repl_probe: __ReplTypeProbe = (\n")
+            push_indented(mut buf, code, "            ")
+            buf.push_str("        )\n")
+            buf.push_str("        let _ = __repl_probe\n")
+        }
+    }
+
+    buf.push_str("    }\n")
+    buf.push_str("}\n")
+
+    try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Render a clean, standalone `.blood` file suitable for `:code` or `:save <path>`.
+pub fn Session.render_export(s: Session) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("namespace repl_export\n\n")
+    push_prelude_helpers(mut buf, s)
+
+    let i: u64 = 0
+    while i < s.items.len() {
+        buf.push_str(s.items[i].code)
+        buf.push_str("\n\n")
+        i += 1
+    }
+
+    let fails_row = build_fails_row(s)
+    buf.push_str("pub fn main() fails { ${fails_row} } {\n")
+    buf.push_str("    provide { std.sys.Host } {\n")
+    if s.stmts.is_empty() {
+        buf.push_str("        ()\n")
+    } else {
+        let j: u64 = 0
+        while j < s.stmts.len() {
+            push_indented(mut buf, s.stmts[j].code, "        ")
+            j += 1
+        }
+    }
+    buf.push_str("    }\n")
+    buf.push_str("}\n")
+
+    try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+}
